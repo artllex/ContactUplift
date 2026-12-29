@@ -1,0 +1,2140 @@
+---
+title: "T-learner"
+format: html
+execute-dir: file
+---
+
+# IMPORT
+```{python}
+#| label: IMPORT
+import pandas as pd
+import numpy as np
+from pathlib import Path
+
+# classes
+from datagetter.data_getter import DataGetter
+from data_classes.cluster_profiler import ClusterProfiler
+from datagetter.connections import Connections
+
+# połączenie
+engine = Connections.polaczenie_hurtownia_master()
+
+# wczytanie zapytania SQL z pliku w tym samym katalogu co .qmd
+sql_path = Path("sql_query.sql")
+test_query = sql_path.read_text(encoding="utf-8")
+
+# wykonanie zapytania
+dataset = DataGetter.get_data(engine=engine, sql=test_query)
+
+```
+
+
+```{python}
+#| label: COLUMN TYPES
+df = dataset.copy()
+
+df["chosen_group"] = np.where(
+    df["call_group"].isin(["REACHED", "NO_REACH"]), 
+    "CHOSEN", "NOT_CHOSEN")
+
+# --- definicje kolumn ---
+ID_COLS = ['phone', 'order_id', 'return_order_id']
+DATE_COLS = [
+    'reportAt','campaign_start_date','first_call_date','last_call_date',
+    'pred_date','return_at'
+]
+NUM_COLS = [
+    'value','diff_campaign_start_date','diff_first_call_date','diff_last_call_date',
+    'pred_score','diff_pred_campaign_start_date','diff_pred_first_call_date',
+    'diff_pred_last_call_date','return_value','diff_return_campaign_start_date',
+    'diff_return_first_call_date','diff_return_last_call_date','return_expected_value',
+    'nth_purch_potential','city_lud','voucher_life_avg','client_age','pax','tripDuration',
+    'pax_adult','hotel_rating_avg_woy','reportAt_diff_last_end','reportAt_diff_purch',
+    'dayToStart','createdAt_diff','price','startAt_woy','PAX_3Y_avg','participant_occurrences',
+    'min_distance_to_bok_km','user_experience','min_distance_to_airport_km',
+    'hotel_category_avg_woy','hotel_reviews_avg_woy','TTV_tr_avg_woy','TTV_tr_multi',
+    'client_order_age','n_returns','current_agreement_status','attempted',
+    'provision_tr','Provision_BOK'
+]
+CAT_COLS = [
+    'treatment','call_group','call_status','return_channel','channel',
+    'SquadShort_id','catering_id','user_team_id','country_main_name','dim_style', 'chosen_group'
+]
+
+# --- rzutowania typów ---
+for col in DATE_COLS:
+    if col in df.columns:
+        df[col] = pd.to_datetime(df[col], errors='coerce')
+
+for col in NUM_COLS:
+    if col in df.columns:
+        df[col] = pd.to_numeric(df[col], errors='coerce')
+
+for col in CAT_COLS + ID_COLS:
+    if col in df.columns:
+        df[col] = df[col].astype('category')
+
+# ZMIENNE POMOCNICZE DO MODELU
+# y jako 0/1 zamiast stringów 'returned'/'no_return'
+if 'y_returned' in df.columns:
+    df['y_returned'] = (df['y_returned'].astype(str) == 'returned').astype('int8')
+
+# Wskaźnik treatmentu (telefon zakończony sukcesem)
+if 'call_group' in df.columns:
+    df['treatment'] = (df['call_group'].astype(str) == 'REACHED').astype('int8')
+
+# Te kolumny lepiej jako 0/1 (liczbowe):
+cols = ['current_agreement_status', 'attempted']
+for col in cols:
+    if col in df.columns:
+        df[col] = (
+            pd.to_numeric(df[col], errors='coerce')
+            .fillna(0).astype('int8')
+        )
+
+```
+
+
+```{python}
+#| label: SET CONTROL
+# --- DEFINICJA POLITYKI KONTROLI ---
+# Dostępne warianty:
+#  - 'no_call_plus_no_reach'  : CONTROL = NO_CALL ∪ NOT_REACHED
+#  - 'no_reach_only'          : CONTROL = NOT_REACHED (NO_CALL odrzucamy)
+#  - 'no_call_only'           : CONTROL = NO_CALL (rzadziej sensowne, ale bywa przydatne)
+control_policy = 'no_call_plus_no_reach'  # <- ustaw świadomie
+
+cg = df['call_group'].astype(str) if 'call_group' in df.columns else None
+
+if control_policy == 'no_call_plus_no_reach':
+    ctrl_mask = cg.isin(['NO_CALL', 'NOT_REACHED'])
+elif control_policy == 'no_reach_only':
+    ctrl_mask = cg.eq('NOT_REACHED')
+elif control_policy == 'no_call_only':
+    ctrl_mask = cg.eq('NO_CALL')
+else:
+    raise ValueError("Nieznana polityka kontroli: wybierz 'no_call_plus_no_reach', 'no_reach_only' lub 'no_call_only'.")
+
+treat_mask = df['treatment'].eq(1) if 'treatment' in df.columns else False
+
+# Finalny zbiór do T-/X-learnera: tylko treatment ∪ control (wg polityki)
+df_model = df.loc[treat_mask | ctrl_mask].copy()
+
+# (Opcjonalnie) tag do analizy
+df_model['control_policy'] = control_policy
+
+```
+
+
+# Typowanie zmiennych
+```{python}
+#| label: FEATURE UPLIFT RANKING
+import pandas as pd
+import numpy as np
+
+def calc_uplift_bin(g: pd.DataFrame) -> float:
+    n_t = (g['treatment'] == 1).sum()
+    n_c = (g['treatment'] == 0).sum()
+    if n_t == 0 or n_c == 0:
+        return np.nan
+    p_t = g.loc[g['treatment'] == 1, 'y_returned'].mean()
+    p_c = g.loc[g['treatment'] == 0, 'y_returned'].mean()
+    return p_t - p_c
+
+def classify_trend(uplifts: pd.Series) -> str:
+    u = uplifts.dropna().to_numpy()
+    if u.size <= 1:
+        return "flat"
+    diffs = np.diff(u)
+    if np.all(diffs > 0):
+        return "upright"
+    elif np.all(diffs < 0):
+        return "downward"
+    elif np.isclose(diffs, 0).all():
+        return "flat"
+    else:
+        return "mixed"
+
+results = []
+
+for feat in FEATURES:
+    print(f"Przetwarzam: {feat}")
+
+    # Robimy kopię, by uniknąć SettingWithCopyWarning
+    tmp = df_model[[feat, 'treatment', 'y_returned']].dropna().copy()
+    if tmp.empty:
+        continue
+
+    if pd.api.types.is_numeric_dtype(tmp[feat]):
+        # kwartyle (qcut daje Categorical) – jawnie observed=True niżej
+        tmp['bin'] = pd.qcut(tmp[feat], q=4, duplicates='drop')
+    else:
+        # top-k kategorii (reszta odcinamy), 'bin' jako kategoria dla porządku
+        top_vals = tmp[feat].value_counts().index[:10]
+        tmp = tmp.loc[tmp[feat].isin(top_vals)].copy()
+        tmp['bin'] = pd.Categorical(tmp[feat].astype(str))
+
+    # Kluczowa zmiana: observed=True, by nie było FutureWarning
+    uplift_by_bin = tmp.groupby('bin', observed=True).apply(calc_uplift_bin)
+
+    spread = (uplift_by_bin.max() - uplift_by_bin.min())
+    trend = classify_trend(uplift_by_bin)
+
+    results.append({
+        'feature': feat,
+        'n_bins': int(uplift_by_bin.notna().sum()),
+        'uplift_min': float(uplift_by_bin.min()) if uplift_by_bin.notna().any() else np.nan,
+        'uplift_max': float(uplift_by_bin.max()) if uplift_by_bin.notna().any() else np.nan,
+        'uplift_spread': float(spread) if pd.notna(spread) else np.nan,
+        'trend_type': trend
+    })
+
+ranking = pd.DataFrame(results).sort_values('uplift_spread', ascending=False, na_position='last')
+ranking.reset_index(drop=True, inplace=True)
+
+print("\n=== FEATURE UPLIFT RANKING (TOP 20) ===")
+print(ranking.head(20).to_string(index=False))
+
+```
+
+
+
+
+# LEARNER
+```{python}
+# --- KONFIG ---
+SELECTED_FEATURES = [
+    'dayToStart',
+    'channel',
+    'participant_occurrences',
+    'user_experience',       # zalecana winsoryzacja
+    'dim_style',
+    'value',
+    'pred_score',
+    'PAX_3Y_avg'
+]
+
+# lista featurów do modelu (Twoje top 10–15 z rankingu)
+TOP_FEATURES = [
+    "dayToStart","city_lud","value","pred_score","user_experience",
+    "participant_occurrences","nth_purch_potential","PAX_3Y_avg",
+    "dim_style","channel"
+]
+
+TOP_FEATURES = [
+    'dayToStart',
+    'channel',
+    'participant_occurrences',
+    'user_experience',       # zalecana winsoryzacja
+    'dim_style',
+    'value',
+    'pred_score',
+    'PAX_3Y_avg'
+]
+
+TOP_FEATURES = [
+    'dayToStart',
+    'channel',
+    'participant_occurrences',
+    'user_experience',       # zalecana winsoryzacja
+    'dim_style',
+    'value',
+    'pred_score',
+    'PAX_3Y_avg', 
+    "nth_purch_potential","city_lud"
+]
+```
+
+# Podwójne propensity
+```{python}
+# ============================================
+# X-LEARNER (selection-aware) + KALIBRACJA μ1/μ0
+# + EV (gross/net) + sanity check grup
+# ============================================
+
+import numpy as np
+import pandas as pd
+import warnings
+from typing import List, Tuple, Dict
+
+warnings.filterwarnings(
+    "ignore",
+    message=r"X does not have valid feature names, but LGBM.* was fitted with feature names"
+)
+
+# --- LightGBM (fallback do sklearn, jeśli brak) ---
+try:
+    from lightgbm import LGBMClassifier, LGBMRegressor
+    HAVE_LGBM = True
+except Exception:
+    from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor
+    HAVE_LGBM = False
+
+from sklearn.model_selection import StratifiedKFold
+from sklearn.metrics import roc_auc_score
+from sklearn.preprocessing import OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from pandas.api.types import is_numeric_dtype, is_object_dtype, CategoricalDtype
+
+# =============== KONFIG ===============
+SEED                 = 42
+N_FOLDS_PROP         = 5
+CALL_COST            = 16.39
+WINSOR_P             = 0.995
+
+# Prowizje i macierz przejść
+COMM_RATE_ONLINE     = 0.10   # 10%
+COMM_RATE_OFFLINE    = 0.03   # 3%
+
+TRANSITION = {
+    "online": {"online": 0.95, "off": 0.05},
+    "off":    {"online": 0.15, "off": 0.85}
+}
+# =====================================
+
+def is_categorical(series: pd.Series) -> bool:
+    return bool(is_object_dtype(series) or isinstance(series.dtype, CategoricalDtype))
+
+def make_ohe():
+    try:
+        return OneHotEncoder(handle_unknown="ignore", sparse_output=False)
+    except TypeError:
+        return OneHotEncoder(handle_unknown="ignore", sparse=False)
+
+def build_preprocessor(df: pd.DataFrame, features: List[str]) -> Tuple[ColumnTransformer, List[str], List[str]]:
+    num_cols = [c for c in features if c in df.columns and is_numeric_dtype(df[c])]
+    cat_cols = [c for c in features if c in df.columns and is_categorical(df[c])]
+    pre = ColumnTransformer(
+        transformers=[
+            ("num", "passthrough", num_cols),
+            ("cat", make_ohe(), cat_cols),
+        ],
+        remainder="drop",
+    )
+    return pre, num_cols, cat_cols
+
+def normalize_call_group(s: pd.Series) -> pd.Series:
+    s = s.astype("object").fillna("").str.lower().str.strip()
+    s = s.str.replace(r"[\s\-]+", "_", regex=True)
+    s = s.replace({
+        "reached": "reached",
+        "no_reach": "no_reach",
+        "no_reached": "no_reach",
+        "not_reached": "no_reach",
+        "no_call": "no_call",
+    })
+    s = s.where(s.isin(["reached","no_reach","no_call"]), other="no_call")
+    return s.str.upper()  # REACHED / NO_REACH / NO_CALL
+
+def blended_comm_rate(channel_now: pd.Series) -> np.ndarray:
+    ch = channel_now.fillna("online").astype(str).str.lower()
+    p_on  = np.where(ch == "online", TRANSITION["online"]["online"], TRANSITION["off"]["online"])
+    p_off = 1.0 - p_on
+    return p_on * COMM_RATE_ONLINE + p_off * COMM_RATE_OFFLINE
+
+def calibrate_group(mu_pred: np.ndarray, mask: np.ndarray, y_true: np.ndarray) -> np.ndarray:
+    """
+    Multiplicative calibration: skaluje μ tak, by mean(μ[mask]) == mean(y_true[mask]).
+    """
+    mu_pred = mu_pred.astype(float).copy()
+    if mask.sum() == 0:
+        return np.clip(mu_pred, 0, 1)
+    target_mean = float(np.mean(y_true[mask]))
+    current_mean = float(np.mean(mu_pred[mask]))
+    if current_mean <= 1e-9:
+        return np.clip(mu_pred, 0, 1)
+    scale = target_mean / current_mean
+    return np.clip(mu_pred * scale, 0.0, 1.0)
+
+def fit_propensity_a(df: pd.DataFrame, features: List[str]) -> Tuple[np.ndarray, float]:
+    """
+    a(x) = P(S=1|X) — na całej populacji; S=1 jeśli call_group in {REACHED, NO_REACH}
+    """
+    cg = normalize_call_group(df["call_group"])
+    S = ((cg == "REACHED") | (cg == "NO_REACH")).astype(int).values
+
+    # imputacja liczb medianą
+    X = df.copy()
+    for f in features:
+        if f in X.columns and is_numeric_dtype(X[f]):
+            med = pd.to_numeric(X[f], errors="coerce").median()
+            X[f] = pd.to_numeric(X[f], errors="coerce").fillna(med)
+
+    if HAVE_LGBM:
+        clf = LGBMClassifier(
+            force_row_wise=True,
+            n_estimators=1000, learning_rate=0.05,
+            num_leaves=31, min_data_in_leaf=200,
+            subsample=0.8, colsample_bytree=0.8,
+            objective="binary", random_state=SEED, n_jobs=-1, verbose=-1
+        )
+    else:
+        from sklearn.ensemble import GradientBoostingClassifier
+        clf = GradientBoostingClassifier(random_state=SEED)
+
+    a_hat = np.zeros(len(X))
+    skf = StratifiedKFold(n_splits=N_FOLDS_PROP, shuffle=True, random_state=SEED)
+    aucs = []
+    for tr_idx, ho_idx in skf.split(X[features], S):
+        tr, ho = X.iloc[tr_idx], X.iloc[ho_idx]
+        pre,_,_ = build_preprocessor(tr, features)
+        pipe = Pipeline([("pre", pre), ("clf", clf)])
+        pipe.fit(tr[features], S[tr_idx])
+        a_hat[ho_idx] = pipe.predict_proba(ho[features])[:,1]
+        # AUC na train (z grubsza diagnostycznie)
+        aucs.append(roc_auc_score(S[tr_idx], pipe.predict_proba(tr[features])[:,1]))
+    print(f"[Selection propensity a(x)=P(S=1|X)] AUC folds: {np.round(np.array(aucs),4)} | mean={np.mean(aucs):.4f}")
+    return a_hat, float(np.mean(aucs))
+
+def fit_propensity_e(df_S1: pd.DataFrame, features: List[str]) -> Tuple[np.ndarray, float]:
+    """
+    e(x) = P(T=1|X,S=1) — tylko na S=1 (REACHED+NO_REACH). T=1 dla REACHED, T=0 dla NO_REACH.
+    """
+    cg = normalize_call_group(df_S1["call_group"])
+    T = (cg == "REACHED").astype(int).values
+
+    X = df_S1.copy()
+    for f in features:
+        if f in X.columns and is_numeric_dtype(X[f]):
+            med = pd.to_numeric(X[f], errors="coerce").median()
+            X[f] = pd.to_numeric(X[f], errors="coerce").fillna(med)
+
+    if HAVE_LGBM:
+        clf = LGBMClassifier(
+            force_row_wise=True,
+            n_estimators=1000, learning_rate=0.05,
+            num_leaves=31, min_data_in_leaf=200,
+            subsample=0.8, colsample_bytree=0.8,
+            objective="binary", random_state=SEED, n_jobs=-1, verbose=-1
+        )
+    else:
+        from sklearn.ensemble import GradientBoostingClassifier
+        clf = GradientBoostingClassifier(random_state=SEED)
+
+    e_hat = np.zeros(len(X))
+    skf = StratifiedKFold(n_splits=N_FOLDS_PROP, shuffle=True, random_state=SEED)
+    aucs = []
+    for tr_idx, ho_idx in skf.split(X[features], T):
+        tr, ho = X.iloc[tr_idx], X.iloc[ho_idx]
+        pre,_,_ = build_preprocessor(tr, features)
+        pipe = Pipeline([("pre", pre), ("clf", clf)])
+        pipe.fit(tr[features], T[tr_idx])
+        e_hat[ho_idx] = pipe.predict_proba(ho[features])[:,1]
+        aucs.append(roc_auc_score(T[tr_idx], pipe.predict_proba(tr[features])[:,1]))
+    print(f"[Treatment propensity e(x|S=1)] AUC folds: {np.round(np.array(aucs),4)} | mean={np.mean(aucs):.4f}")
+    return e_hat, float(np.mean(aucs))
+
+def run_xlearner_selection_aware(
+    df: pd.DataFrame,
+    features: List[str],
+    call_cost: float = CALL_COST,
+    winsor_p: float = WINSOR_P
+) -> Tuple[Dict, pd.DataFrame]:
+    """
+    - a(x) na całej populacji
+    - e(x) na S=1
+    - μ1 (na REACHED), μ0 (na NO_REACH)
+    - kalibracja: mean(μ1|REACHED)=p_hist(REACHED); mean(μ0|NO_REACH)=p_hist(NO_REACH)
+    - τ = μ1_cal - μ0_cal
+    - EV: gross/net, recommend_call
+    """
+
+    need = {"phone","treatment","y_returned","value","channel","call_group"}
+    miss = need - set(df.columns)
+    if miss:
+        raise ValueError(f"Brak kolumn: {miss}")
+
+    data = df.copy()
+    data["treatment"]  = pd.to_numeric(data["treatment"], errors="coerce").fillna(0).astype(int)
+    data["y_returned"] = pd.to_numeric(data["y_returned"], errors="coerce").fillna(0).astype(int)
+    data["call_group"] = normalize_call_group(data["call_group"])
+
+    # --- a(x) ---
+    a_hat, a_auc = fit_propensity_a(data, features)
+
+    # --- S=1 i S=0 maski ---
+    S1_mask = (data["call_group"].isin(["REACHED","NO_REACH"])).values
+    S0_mask = ~S1_mask
+
+    # --- e(x|S=1) ---
+    df_S1 = data.loc[S1_mask].copy()
+    e_hat_S1, e_auc = fit_propensity_e(df_S1, features)
+
+    # --- μ1 na REACHED; μ0 na NO_REACH (tylko S=1) ---
+    y_S1 = df_S1["y_returned"].values
+    T_S1 = (df_S1["call_group"]=="REACHED").astype(int).values
+    mask_T1 = (T_S1 == 1)  # REACHED
+    mask_T0 = (T_S1 == 0)  # NO_REACH
+
+    pre_all,_,_ = build_preprocessor(df_S1, features)
+
+    if HAVE_LGBM:
+        mu1_clf = LGBMClassifier(
+            force_row_wise=True,
+            n_estimators=1200, learning_rate=0.05,
+            num_leaves=63, min_data_in_leaf=200,
+            subsample=0.8, colsample_bytree=0.8,
+            objective="binary", random_state=SEED, n_jobs=-1, verbose=-1
+        )
+        mu0_clf = LGBMClassifier(
+            force_row_wise=True,
+            n_estimators=1200, learning_rate=0.05,
+            num_leaves=63, min_data_in_leaf=200,
+            subsample=0.8, colsample_bytree=0.8,
+            objective="binary", random_state=SEED, n_jobs=-1, verbose=-1
+        )
+    else:
+        from sklearn.ensemble import GradientBoostingClassifier
+        mu1_clf = GradientBoostingClassifier(random_state=SEED)
+        mu0_clf = GradientBoostingClassifier(random_state=SEED)
+
+    mu1_pipe = Pipeline([("pre", pre_all), ("clf", mu1_clf)])
+    mu0_pipe = Pipeline([("pre", pre_all), ("clf", mu0_clf)])
+
+    mu1_pipe.fit(df_S1.loc[mask_T1, features], y_S1[mask_T1])  # REACHED
+    mu0_pipe.fit(df_S1.loc[mask_T0, features], y_S1[mask_T0])  # NO_REACH
+
+    # Predykcje μ na całej populacji (transport przez X)
+    mu1_hat_all = mu1_pipe.predict_proba(data[features])[:,1]
+    mu0_hat_all = mu0_pipe.predict_proba(data[features])[:,1]
+
+    # --- Kalibracja grupowa (REACHED dla μ1, NO_REACH dla μ0) ---
+    mask_REACHED  = (data["call_group"]=="REACHED").values
+    mask_NOREACH  = (data["call_group"]=="NO_REACH").values
+    y_all         = data["y_returned"].values
+
+    mu1_cal = calibrate_group(mu1_hat_all, mask_REACHED, y_all)
+    mu0_cal = calibrate_group(mu0_hat_all, mask_NOREACH, y_all)
+
+    # --- Uplift ---
+    tau = mu1_cal - mu0_cal
+
+    # --- Marża oczekiwana (blended) + capping ---
+    blended_rate = blended_comm_rate(data["channel"])
+    expected_margin_raw = pd.to_numeric(data["value"], errors="coerce").fillna(0.0).values * blended_rate
+    cap = np.quantile(expected_margin_raw[~np.isnan(expected_margin_raw)], WINSOR_P)
+    expected_margin = np.minimum(expected_margin_raw, cap)
+
+    # --- EV ---
+    ev_no_call = mu0_cal * expected_margin
+    ev_call    = mu1_cal * expected_margin - call_cost
+    incremental_value = ev_call - ev_no_call
+    recommend_call = (tau > 0) & (incremental_value > 0) & (mu1_cal > mu0_cal)
+
+    # --- Tabela wynikowa ---
+    out = pd.DataFrame({
+        "phone": data["phone"].values,
+        "call_group": data["call_group"].values,
+        "mu0": mu0_cal,
+        "mu1_cal": mu1_cal,
+        "uplift_estimated": tau,
+        "expected_margin_raw": expected_margin_raw,
+        "expected_margin_capped": expected_margin,
+        "ev_no_call": ev_no_call,
+        "ev_call": ev_call,
+        "incremental_value": incremental_value,
+        "recommend_call": recommend_call,
+        "y_returned": y_all
+    })
+
+    # real return_value (jeśli masz) + actual_margin
+    if "return_value" in data.columns:
+        out["return_value"] = pd.to_numeric(data["return_value"], errors="coerce").fillna(0.0).values
+        out["actual_margin"] = out["return_value"] * blended_rate
+    else:
+        out["return_value"] = 0.0
+        out["actual_margin"] = 0.0
+
+    table_ev = out.sort_values("incremental_value", ascending=False).reset_index(drop=True)
+
+    metrics = {
+        "a_auc": a_auc,
+        "e_auc": e_auc,
+        "mean_mu1_REACHED": float(mu1_cal[mask_REACHED].mean()) if mask_REACHED.any() else np.nan,
+        "p_hist_REACHED": float(y_all[mask_REACHED].mean()) if mask_REACHED.any() else np.nan,
+        "mean_mu0_NOREACH": float(mu0_cal[mask_NOREACH].mean()) if mask_NOREACH.any() else np.nan,
+        "p_hist_NOREACH": float(y_all[mask_NOREACH].mean()) if mask_NOREACH.any() else np.nan,
+        "mean_tau_all": float(np.mean(tau)),
+    }
+    print("\n=== WYNIKI (X-Learner — selection-aware z kalibracją μ1/μ0) ===")
+    print(f"a(x) AUC: {metrics['a_auc']:.4f} | e(x|S=1) AUC: {metrics['e_auc']:.4f}")
+    if not np.isnan(metrics["p_hist_REACHED"]):
+        print(f"mean(μ1|REACHED)={metrics['mean_mu1_REACHED']:.4f} vs p_hist(REACHED)={metrics['p_hist_REACHED']:.4f}")
+    if not np.isnan(metrics["p_hist_NOREACH"]):
+        print(f"mean(μ0|NO_REACH)={metrics['mean_mu0_NOREACH']:.4f} vs p_hist(NO_REACH)={metrics['p_hist_NOREACH']:.4f}")
+    print(f"mean(τ) all: {metrics['mean_tau_all']:.4f}")
+
+    return metrics, table_ev
+
+# ---------- SANITY CHECK tabelka ----------
+def build_flags(call_group: pd.Series) -> pd.DataFrame:
+    cg = normalize_call_group(call_group)
+    return pd.DataFrame({
+        "REACHED":  (cg=="REACHED").astype(int),
+        "NO_REACH": (cg=="NO_REACH").astype(int),
+        "NO_CALL":  (cg=="NO_CALL").astype(int),
+    })
+
+def _ensure_flag(df: pd.DataFrame, name: str) -> pd.Series:
+    if name in df.columns: return df[name].astype(int)
+    cand = [c for c in df.columns if c in (f"{name}_x", f"{name}_y")]
+    if cand: return df[cand].max(axis=1).fillna(0).astype(int)
+    return pd.Series(0, index=df.index, dtype=int)
+
+def sanity_check_table(table_ev: pd.DataFrame, df_run: pd.DataFrame, call_cost: float = CALL_COST) -> pd.DataFrame:
+    need_ev = {"phone","ev_call","ev_no_call","mu0","mu1_cal"}
+    miss = need_ev - set(table_ev.columns)
+    if miss:
+        raise KeyError(f"Brak w table_ev: {miss}")
+
+    te = table_ev.copy()
+    for c in ["REACHED","NO_REACH","NO_CALL","call_group","y_returned"]:
+        if c in te.columns: te.drop(columns=[c], inplace=True)
+
+    base = df_run.loc[:, ["phone","call_group","y_returned"]].drop_duplicates("phone").copy()
+    base["call_group"] = normalize_call_group(base["call_group"])
+    base["y_returned"] = pd.to_numeric(base["y_returned"], errors="coerce")
+    flags = build_flags(base["call_group"])
+    base = pd.concat([base, flags], axis=1)
+
+    if "return_value" not in te.columns:
+        if "return_value" in df_run.columns:
+            rv = df_run.loc[:, ["phone","return_value"]].drop_duplicates("phone")
+            te = te.merge(rv, on="phone", how="left")
+        else:
+            te["return_value"] = 0.0
+    te["return_value"] = pd.to_numeric(te["return_value"], errors="coerce").fillna(0.0)
+
+    df = te.merge(base, on="phone", how="left")
+    for name in ["REACHED","NO_REACH","NO_CALL"]:
+        df[name] = _ensure_flag(df, name)
+
+    groups = {
+        "REACHED":           (df["REACHED"]==1),
+        "NO_REACH":          (df["NO_REACH"]==1),
+        "NO_CALL":           (df["NO_CALL"]==1),
+        "NO_REACH+NO_CALL":  ((df["NO_REACH"]==1)|(df["NO_CALL"]==1)),
+        "ALL":               pd.Series(True, index=df.index),
+    }
+
+    rows = []
+    for label, mask in groups.items():
+        sub = df.loc[mask].copy()
+        n = int(mask.sum())
+        if n == 0:
+            rows.append({
+                "grupa": label, "liczebność": 0,
+                "p_hist": np.nan,
+                "p_pred_no_call": np.nan, "p_pred_with_call": np.nan, "uplift_model": np.nan,
+                "Σ PRZYCHÓD z telefonem (GROSS)": 0.0, "Σ KOSZT telefonu": 0.0,
+                "Σ ZYSK z telefonem (NET)": 0.0, "Σ ZYSK bez telefonu (NET)": 0.0,
+                "Δ ZYSK (telefon − brak)": 0.0, "Σ REAL return_value": 0.0
+            })
+            continue
+
+        p_hist = float(sub["y_returned"].mean())
+        p_mu0  = float(sub["mu0"].mean())
+        p_mu1  = float(sub["mu1_cal"].mean())
+        uplift = p_mu1 - p_mu0
+
+        ev_c = sub["ev_call"].astype(float).to_numpy()
+        ev_n = sub["ev_no_call"].astype(float).to_numpy()
+
+        if label == "NO_REACH":
+            gross_with_call = ev_n.sum()
+            cost_with_call  = 0.0
+            net_with_call   = ev_n.sum()
+        elif label == "NO_REACH+NO_CALL":
+            is_nr = (sub["NO_REACH"]==1).to_numpy(bool)
+            is_nc = (sub["NO_CALL"]==1).to_numpy(bool)
+            gross_nr = ev_n[is_nr].sum(); cost_nr = 0.0; net_nr = ev_n[is_nr].sum()
+            gross_nc = (ev_c[is_nc] + call_cost).sum(); cost_nc = call_cost * int(is_nc.sum()); net_nc = ev_c[is_nc].sum()
+            gross_with_call = gross_nr + gross_nc
+            cost_with_call  = cost_nr + cost_nc
+            net_with_call   = net_nr + net_nc
+        else:
+            gross_with_call = (ev_c + call_cost).sum()
+            cost_with_call  = call_cost * n
+            net_with_call   = ev_c.sum()
+
+        net_no_call = ev_n.sum()
+        delta_net   = net_with_call - net_no_call
+        sum_return_value = float(sub["return_value"].sum())
+
+        rows.append({
+            "grupa": label,
+            "liczebność": n,
+            "p_hist": p_hist,
+            "p_pred_no_call": p_mu0,
+            "p_pred_with_call": p_mu1,
+            "uplift_model": uplift,
+            "Σ PRZYCHÓD z telefonem (GROSS)": float(gross_with_call),
+            "Σ KOSZT telefonu": float(cost_with_call),
+            "Σ ZYSK z telefonem (NET)": float(net_with_call),
+            "Σ ZYSK bez telefonu (NET)": float(net_no_call),
+            "Δ ZYSK (telefon − brak)": float(delta_net),
+            "Σ REAL return_value": sum_return_value,
+        })
+
+    out = pd.DataFrame(rows)
+
+    # ładny print
+    def pln(x): return f"{x:,.2f} zł".replace(",", "X").replace(".", ",").replace("X",".")
+    disp = out.copy()
+    for c in ["Σ PRZYCHÓD z telefonem (GROSS)", "Σ KOSZT telefonu",
+              "Σ ZYSK z telefonem (NET)", "Σ ZYSK bez telefonu (NET)",
+              "Δ ZYSK (telefon − brak)", "Σ REAL return_value"]:
+        disp[c] = disp[c].map(pln)
+    for c in ["p_hist","p_pred_no_call","p_pred_with_call","uplift_model"]:
+        disp[c] = disp[c].map(lambda v: f"{v:.4f}" if pd.notna(v) else "—")
+
+    print("\n=== SANITY CHECK (GROSS + koszt + NET + REAL return_value) ===")
+    print(disp.to_string(index=False))
+    return out
+
+# ========== URUCHOMIENIE ==========
+
+# 1) sanity wejścia
+for col in ["treatment","y_returned","value","phone","channel","call_group"]:
+    if col not in df_model.columns:
+        raise ValueError(f"Brak kolumny: {col}")
+
+df_run = df_model.dropna(subset=["treatment","y_returned","value","phone","channel","call_group"]).copy()
+df_run["treatment"]  = df_run["treatment"].astype(int)
+df_run["y_returned"] = df_run["y_returned"].astype(int)
+df_run["call_group"] = normalize_call_group(df_run["call_group"])
+
+# 2) trenowanie i tabela EV
+metrics, table_ev = run_xlearner_selection_aware(df_run, TOP_FEATURES, call_cost=CALL_COST, winsor_p=WINSOR_P)
+
+# 3) podgląd TOP-20
+print("\n=== TOP-20 po incremental_value ===")
+cols_show = ["phone","mu0","mu1_cal","uplift_estimated","ev_no_call","ev_call","incremental_value","recommend_call"]
+if "return_value" in table_ev.columns: cols_show += ["return_value"]
+if "actual_margin" in table_ev.columns: cols_show += ["actual_margin"]
+print(table_ev.loc[:, cols_show].head(20).to_string(index=False))
+
+# 4) sanity check grup
+_ = sanity_check_table(table_ev, df_run, call_cost=CALL_COST)
+
+```
+
+#  X-LEARNER (faster, without cv)
+```{python}
+#| label: X-LEARNER
+
+# ============================================
+# X-LEARNER (cross-fit) + Propensity + IPW + Kalibracja (SHIFT)
+# + EV z dwiema prowizjami (online/offline) ważonymi macierzą przejść
+# + Capping marży + Flaga decyzji + Uciszone logi
+# ============================================
+
+import numpy as np
+import pandas as pd
+import warnings
+from typing import List, Tuple, Dict
+
+# --- Uciszenie wybranych ostrzeżeń (czytelniejsze logi) ---
+warnings.filterwarnings(
+    "ignore",
+    message=r"X does not have valid feature names, but LGBM.* was fitted with feature names"
+)
+warnings.filterwarnings(
+    "ignore",
+    message=r"is_categorical_dtype is deprecated and will be removed"
+)
+
+# --- LightGBM (jeśli brak, spadamy do sklearn GBM) ---
+try:
+    from lightgbm import LGBMClassifier, LGBMRegressor
+    HAVE_LGBM = True
+except Exception:
+    from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor
+    HAVE_LGBM = False
+
+from sklearn.model_selection import StratifiedKFold
+from sklearn.metrics import roc_auc_score
+from sklearn.preprocessing import OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from pandas.api.types import is_numeric_dtype, is_object_dtype, CategoricalDtype
+
+# =============== KONFIG ===============
+
+SEED                 = 42
+N_FOLDS_PROP         = 5                 # cross-fit propensity
+TRIM_LOW, TRIM_HIGH  = 0.02, 0.98        # trimming IPW
+CALL_COST            = 16.39             # koszt telefonu
+WINSOR_P             = 0.995             # capping marży (winsor na 99.5p)
+
+# --- Prowizje i macierz przejść (wg specyfikacji) ---
+COMM_RATE_ONLINE     = 0.10              # 10% dla zakupów online
+COMM_RATE_OFFLINE    = 0.03              # 3% dla zakupów offline (10% - 7% salon)
+
+# P(channel_next | channel_now)
+TRANSITION = {
+    "online": {"online": 0.95, "off": 0.05},
+    "off":    {"online": 0.15, "off": 0.85}
+}
+# =====================================
+
+def is_categorical(series: pd.Series) -> bool:
+    return bool(is_object_dtype(series) or isinstance(series.dtype, CategoricalDtype))
+
+def make_ohe():
+    # zgodność wersji sklearn: preferuj sparse_output=False, w starszych użyj sparse=False
+    try:
+        return OneHotEncoder(handle_unknown="ignore", sparse_output=False)
+    except TypeError:
+        return OneHotEncoder(handle_unknown="ignore", sparse=False)
+
+def build_preprocessor(df: pd.DataFrame, features: List[str]) -> Tuple[ColumnTransformer, List[str], List[str]]:
+    num_cols = [c for c in features if c in df.columns and is_numeric_dtype(df[c])]
+    cat_cols = [c for c in features if c in df.columns and is_categorical(df[c])]
+    pre = ColumnTransformer(
+        transformers=[
+            ("num", "passthrough", num_cols),
+            ("cat", make_ohe(), cat_cols),
+        ],
+        remainder="drop",
+    )
+    return pre, num_cols, cat_cols
+
+def ipw_ate(y, t, e, trim=(TRIM_LOW, TRIM_HIGH)):
+    e = np.clip(e, trim[0], trim[1])
+    w_t = t / e
+    w_c = (1 - t) / (1 - e)
+    return (w_t * y).sum() / w_t.sum() - (w_c * y).sum() / w_c.sum()
+
+def topk_curve(values: np.ndarray, grid=(0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0)):
+    order = np.argsort(-values)
+    out = []
+    for k in grid:
+        n = max(1, int(k * len(values)))
+        out.append((int(k*100), float(values[order[:n]].mean())))
+    return out
+
+def blended_comm_rate(channel_now: pd.Series) -> np.ndarray:
+    """
+    Zwraca wektor oczekiwanej stopy prowizji (ONLINE=10%, OFFLINE=3%)
+    ważonej prawdopodobieństwem przejść zależnym od bieżącego kanału.
+    """
+    ch = channel_now.fillna("online").astype(str).str.lower()
+    p_on  = np.where(ch == "online", TRANSITION["online"]["online"], TRANSITION["off"]["online"])
+    p_off = 1.0 - p_on
+    return p_on * COMM_RATE_ONLINE + p_off * COMM_RATE_OFFLINE
+
+def run_xlearner_crossfit(
+    df: pd.DataFrame,
+    features: List[str],
+    call_cost: float = CALL_COST,
+    winsor_p: float = WINSOR_P,
+    seed: int = SEED
+) -> Tuple[Dict, pd.DataFrame]:
+
+    # --- sanity ---
+    need = {"treatment","y_returned","value","phone","channel"}
+    miss = need - set(df.columns)
+    if miss:
+        raise ValueError(f"Brak kolumn: {miss}")
+    if not set(df["channel"].dropna().astype(str).str.lower().unique()).issubset({"online","off"}):
+        raise ValueError("Kolumna 'channel' musi mieć wartości wyłącznie 'online' / 'off'.")
+
+    df = df.copy()
+    df["treatment"]   = df["treatment"].astype(int)
+    df["y_returned"]  = df["y_returned"].astype(int)
+
+    # imputacja liczb medianą; kategorie zostają
+    for f in features:
+        if f in df.columns and is_numeric_dtype(df[f]):
+            med = pd.to_numeric(df[f], errors="coerce").median()
+            df[f] = pd.to_numeric(df[f], errors="coerce").fillna(med)
+
+    # preprocessor
+    pre, _, _ = build_preprocessor(df, features)
+
+    y = df["y_returned"].values
+    t = df["treatment"].values
+
+    # ---------------- PROPENSITY e(x) cross-fit ----------------
+    if HAVE_LGBM:
+        prop = LGBMClassifier(
+            force_row_wise=True,
+            n_estimators=1000, learning_rate=0.05,
+            num_leaves=31, min_data_in_leaf=200,
+            subsample=0.8, colsample_bytree=0.8,
+            objective="binary", random_state=seed, n_jobs=-1, verbose=-1
+        )
+    else:
+        from sklearn.ensemble import GradientBoostingClassifier
+        prop = GradientBoostingClassifier(random_state=seed)
+
+    e_hat = np.zeros(len(df))
+    skf = StratifiedKFold(n_splits=N_FOLDS_PROP, shuffle=True, random_state=seed)
+    aucs = []
+    for tr_idx, ho_idx in skf.split(df[features], t):
+        tr = df.iloc[tr_idx]; ho = df.iloc[ho_idx]
+        pre_p, _, _ = build_preprocessor(tr, features)
+        pipe_p = Pipeline([("pre", pre_p), ("clf", prop)])
+        pipe_p.fit(tr[features], tr["treatment"])
+        e_hat[ho_idx] = pipe_p.predict_proba(ho[features])[:,1]
+        aucs.append(roc_auc_score(tr["treatment"], pipe_p.predict_proba(tr[features])[:,1]))
+    print(f"[Propensity] AUC folds: {np.round(np.array(aucs),4)}  | mean={np.mean(aucs):.4f}")
+
+    e_clip = np.clip(e_hat, TRIM_LOW, TRIM_HIGH)
+
+    # ---------------- Krok 1: μ1, μ0 ----------------
+    if HAVE_LGBM:
+        mu1_model = LGBMClassifier(
+            force_row_wise=True,
+            n_estimators=1200, learning_rate=0.05,
+            num_leaves=63, min_data_in_leaf=200,
+            subsample=0.8, colsample_bytree=0.8,
+            objective="binary", random_state=seed, n_jobs=-1, verbose=-1
+        )
+        mu0_model = LGBMClassifier(
+            force_row_wise=True,
+            n_estimators=1200, learning_rate=0.05,
+            num_leaves=63, min_data_in_leaf=200,
+            subsample=0.8, colsample_bytree=0.8,
+            objective="binary", random_state=seed, n_jobs=-1, verbose=-1
+        )
+    else:
+        from sklearn.ensemble import GradientBoostingClassifier
+        mu1_model = GradientBoostingClassifier(random_state=seed)
+        mu0_model = GradientBoostingClassifier(random_state=seed)
+
+    mu1_pipe = Pipeline([("pre", pre), ("clf", mu1_model)])
+    mu0_pipe = Pipeline([("pre", pre), ("clf", mu0_model)])
+
+    mu1_pipe.fit(df.loc[t==1, features], y[t==1])
+    mu0_pipe.fit(df.loc[t==0, features], y[t==0])
+
+    mu1_hat = mu1_pipe.predict_proba(df[features])[:,1]
+    mu0_hat = mu0_pipe.predict_proba(df[features])[:,1]
+
+    # Pseudo-outcomes
+    D1 = y[t==1] - mu0_pipe.predict_proba(df.loc[t==1, features])[:,1]  # treated
+    D0 = mu1_pipe.predict_proba(df.loc[t==0, features])[:,1] - y[t==0]  # control
+
+    # ---------------- Krok 2: τ1, τ0 (regresja na D1/D0, z IPW) ----------------
+    if HAVE_LGBM:
+        tau1_model = LGBMRegressor(
+            force_row_wise=True,
+            n_estimators=800, learning_rate=0.05,
+            num_leaves=63, min_data_in_leaf=200,
+            subsample=0.8, colsample_bytree=0.8,
+            objective="regression", random_state=seed, n_jobs=-1, verbose=-1
+        )
+        tau0_model = LGBMRegressor(
+            force_row_wise=True,
+            n_estimators=800, learning_rate=0.05,
+            num_leaves=63, min_data_in_leaf=200,
+            subsample=0.8, colsample_bytree=0.8,
+            objective="regression", random_state=seed, n_jobs=-1, verbose=-1
+        )
+    else:
+        from sklearn.ensemble import GradientBoostingRegressor
+        tau1_model = GradientBoostingRegressor(random_state=seed)
+        tau0_model = GradientBoostingRegressor(random_state=seed)
+
+    tau1_pipe = Pipeline([("pre", pre), ("reg", tau1_model)])
+    tau0_pipe = Pipeline([("pre", pre), ("reg", tau0_model)])
+
+    sw_t = 1.0 / e_clip[t==1]
+    sw_c = 1.0 / (1.0 - e_clip[t==0])
+
+    tau1_pipe.fit(df.loc[t==1, features], D1, reg__sample_weight=sw_t)
+    tau0_pipe.fit(df.loc[t==0, features], D0, reg__sample_weight=sw_c)
+
+    tau1_all = tau1_pipe.predict(df[features])
+    tau0_all = tau0_pipe.predict(df[features])
+
+    # Agregacja X-learnera (waga wg e(x))
+    tau_raw = e_clip * tau0_all + (1 - e_clip) * tau1_all
+
+    # ---------------- Kalibracja τ → ATE_IPW (SHIFT) ----------------
+    ate_diff = y[t==1].mean() - y[t==0].mean()
+    ate_ipw  = ipw_ate(y, t, e_hat)
+    shift    = float(ate_ipw - np.mean(tau_raw))
+    tau_cal  = tau_raw + shift   # zachowuje ranking i dopasowuje średnią do ATE_IPW
+
+    print("\n=== WYNIKI (X-Learner, cross-fit) ===")
+    print(f"ATE diff-in-means (all): {ate_diff:.4f}")
+    print(f"ATE IPW (all):           {ate_ipw:.4f}")
+    print(f"mean(tau_raw):           {np.mean(tau_raw):.4f}")
+    print(f"mean(tau_cal):           {np.mean(tau_cal):.4f}   (po kalibracji SHIFT)")
+    for k, v in topk_curve(tau_cal):
+        print(f"Top {k:>3d}% τ_cal mean: {v:.4f}")
+
+    # ---------------- EV z dwiema prowizjami + capping + flaga decyzji ----------------
+    # μ0, μ1 po kalibracji τ (μ1_cal = μ0 + τ_cal)
+    mu0 = mu0_hat
+    mu1_cal = np.clip(mu0 + tau_cal, 0.0, 1.0)
+
+    # Oczekiwana stopa prowizji per klient (zależna od bieżącego kanału + macierzy przejść)
+    rate_blended = blended_comm_rate(df["channel"])
+    # Marginał oczekiwany (przed cappingiem)
+    expected_margin_raw = df["value"].astype(float) * rate_blended
+    # Capping (winsor na wspólnej skali blended margin)
+    cap = np.quantile(expected_margin_raw[~np.isnan(expected_margin_raw)], winsor_p)
+    expected_margin = np.minimum(expected_margin_raw, cap)
+
+    # EV bez telefonu i z telefonem
+    ev_no_call = mu0 * expected_margin
+    ev_call    = mu1_cal * expected_margin - call_cost
+    incremental_value = ev_call - ev_no_call
+
+    # Flaga decyzji: dodatni uplift, dodatni zysk incrementalny, μ1_cal > μ0
+    recommend_call = (tau_cal > 0) & (incremental_value > 0) & (mu1_cal > mu0)
+
+    # Dodatkowe kolumny diagnostyczne (opcjonalne, pomocne przy weryfikacji)
+    # p_on/p_off + marże składowe (nie używane w decyzji, ale ułatwiają audyt)
+    ch = df["channel"].fillna("online").astype(str).str.lower()
+    p_on  = np.where(ch == "online", TRANSITION["online"]["online"], TRANSITION["off"]["online"])
+    p_off = 1.0 - p_on
+    margin_online  = df["value"].astype(float) * COMM_RATE_ONLINE
+    margin_offline = df["value"].astype(float) * COMM_RATE_OFFLINE
+
+    out = pd.DataFrame({
+        "phone": df["phone"].values,
+        "value": df["value"].values,
+        "channel_now": ch.values,
+        "p_return_online": p_on,
+        "p_return_offline": p_off,
+        "margin_online": margin_online,
+        "margin_offline": margin_offline,
+        "expected_margin_raw": expected_margin_raw,
+        "expected_margin_capped": expected_margin,
+        "ev_no_call": ev_no_call,
+        "ev_call": ev_call,
+        "incremental_value": incremental_value,
+        "uplift_estimated": tau_cal,
+        "mu0": mu0,
+        "mu1_cal": mu1_cal,
+        "return_value": df.get("return_value", pd.Series(index=df.index, dtype=float))
+    })
+
+    # "Rzeczywista" marża dla zarejestrowanego powrotu — nie znamy faktycznego kanału powrotu,
+    # więc stosujemy tę samą blended-rate (spójność z definicją EV)
+    out["actual_margin"]  = df.get("return_value", pd.Series(index=df.index, dtype=float)) * rate_blended
+    out["recommend_call"] = recommend_call
+
+    table_ev = out.sort_values("incremental_value", ascending=False).reset_index(drop=True)
+
+    # pakiet metryk do debugowania
+    metrics = {
+        "ate_diff": float(ate_diff),
+        "ate_ipw": float(ate_ipw),
+        "mean_tau_raw": float(np.mean(tau_raw)),
+        "mean_tau_cal": float(np.mean(tau_cal)),
+        "topk_raw": topk_curve(tau_raw),
+        "topk_cal": topk_curve(tau_cal),
+        "prop_auc_mean": float(np.mean(aucs)),
+        "prop_auc_folds": np.array(aucs),
+    }
+    return metrics, table_ev
+
+# ======== PRZYKŁADOWE ODPALENIE ========
+# Minimalny sanity:
+for col in ["treatment","y_returned","value","phone","channel"]:
+    if col not in df_model.columns:
+        raise ValueError(f"Brak kolumny: {col}")
+df_run = df_model.dropna(subset=["treatment","y_returned","value","phone","channel"]).copy()
+df_run["treatment"]  = df_run["treatment"].astype(int)
+df_run["y_returned"] = df_run["y_returned"].astype(int)
+
+# Odpal:
+metrics, table_ev = run_xlearner_crossfit(df_run, TOP_FEATURES)
+
+# Podgląd wyników (zgodnie z Twoją specyfikacją kolumn w tabeli końcowej):
+print("\n=== TOP-20 po incremental_value ===")
+print(
+    table_ev.loc[:, [
+        "phone",
+        "ev_no_call", "ev_call",
+        "incremental_value",
+        "uplift_estimated",
+        "return_value", "actual_margin"
+    ]].head(20).to_string(index=False)
+)
+
+# (Opcjonalnie) zapis:
+# table_ev.to_csv("uplift_ev_blended_commission.csv", index=False, encoding="utf-8")
+
+
+```
+
+#  X-LEARNER (CV)
+```{python}
+# ============================================
+# X-LEARNER (FULL CROSS-FIT):
+# - Propensity e(x) OOF
+# - μ0(x), μ1(x) OOF
+# - τ0(x), τ1(x) OOF
+# + Kalibracja τ (SHIFT → ATE_IPW)
+# + EV z dwiema prowizjami (online/offline) ważonymi macierzą przejść
+# + Capping marży + Flaga decyzji + Uciszone logi
+# ============================================
+
+import numpy as np
+import pandas as pd
+import warnings
+from typing import List, Tuple, Dict
+
+# --- Uciszenie wybranych ostrzeżeń (czytelniejsze logi) ---
+warnings.filterwarnings(
+    "ignore",
+    message=r"X does not have valid feature names, but LGBM.* was fitted with feature names"
+)
+warnings.filterwarnings(
+    "ignore",
+    message=r"is_categorical_dtype is deprecated and will be removed"
+)
+
+# --- LightGBM (jeśli brak, spadamy do sklearn GBM) ---
+try:
+    from lightgbm import LGBMClassifier, LGBMRegressor
+    HAVE_LGBM = True
+except Exception:
+    from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor
+    HAVE_LGBM = False
+
+from sklearn.model_selection import StratifiedKFold
+from sklearn.metrics import roc_auc_score
+from sklearn.preprocessing import OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from pandas.api.types import is_numeric_dtype, is_object_dtype, CategoricalDtype
+
+# =============== KONFIG ===============
+
+SEED                 = 42
+N_FOLDS              = 5                 # cross-fit: tyle samo dla wszystkich kroków
+TRIM_LOW, TRIM_HIGH  = 0.02, 0.98        # trimming IPW
+CALL_COST            = 16.39             # koszt telefonu
+WINSOR_P             = 0.995             # capping marży (winsor na 99.5p)
+
+# --- Prowizje i macierz przejść (wg specyfikacji) ---
+COMM_RATE_ONLINE     = 0.10              # 10% dla zakupów online
+COMM_RATE_OFFLINE    = 0.03              # 3% dla zakupów offline (10% - 7% salon)
+
+# P(channel_next | channel_now)
+TRANSITION = {
+    "online": {"online": 0.95, "off": 0.05},
+    "off":    {"online": 0.15, "off": 0.85}
+}
+# =====================================
+
+def is_categorical(series: pd.Series) -> bool:
+    return bool(is_object_dtype(series) or isinstance(series.dtype, CategoricalDtype))
+
+def make_ohe():
+    # zgodność wersji sklearn: preferuj sparse_output=False, w starszych użyj sparse=False
+    try:
+        return OneHotEncoder(handle_unknown="ignore", sparse_output=False)
+    except TypeError:
+        return OneHotEncoder(handle_unknown="ignore", sparse=False)
+
+def build_preprocessor(df: pd.DataFrame, features: List[str]) -> Tuple[ColumnTransformer, List[str], List[str]]:
+    num_cols = [c for c in features if c in df.columns and is_numeric_dtype(df[c])]
+    cat_cols = [c for c in features if c in df.columns and is_categorical(df[c])]
+    pre = ColumnTransformer(
+        transformers=[
+            ("num", "passthrough", num_cols),
+            ("cat", make_ohe(), cat_cols),
+        ],
+        remainder="drop",
+    )
+    return pre, num_cols, cat_cols
+
+def ipw_ate(y, t, e, trim=(TRIM_LOW, TRIM_HIGH)):
+    e = np.clip(e, trim[0], trim[1])
+    w_t = t / e
+    w_c = (1 - t) / (1 - e)
+    return (w_t * y).sum() / w_t.sum() - (w_c * y).sum() / w_c.sum()
+
+def topk_curve(values: np.ndarray, grid=(0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0)):
+    order = np.argsort(-values)
+    out = []
+    for k in grid:
+        n = max(1, int(k * len(values)))
+        out.append((int(k*100), float(values[order[:n]].mean())))
+    return out
+
+def blended_comm_rate(channel_now: pd.Series) -> np.ndarray:
+    """
+    Oczekiwana stopa prowizji (ONLINE=10%, OFFLINE=3%) ważona macierzą przejść.
+    """
+    ch = channel_now.fillna("online").astype(str).str.lower()
+    p_on  = np.where(ch == "online", TRANSITION["online"]["online"], TRANSITION["off"]["online"])
+    p_off = 1.0 - p_on
+    return p_on * COMM_RATE_ONLINE + p_off * COMM_RATE_OFFLINE
+
+def run_xlearner_full_crossfit(
+    df: pd.DataFrame,
+    features: List[str],
+    call_cost: float = CALL_COST,
+    winsor_p: float = WINSOR_P,
+    n_folds: int = N_FOLDS,
+    seed: int = SEED
+) -> Tuple[Dict, pd.DataFrame]:
+
+    # --- sanity ---
+    need = {"treatment","y_returned","value","phone","channel"}
+    miss = need - set(df.columns)
+    if miss:
+        raise ValueError(f"Brak kolumn: {miss}")
+    if not set(df["channel"].dropna().astype(str).str.lower().unique()).issubset({"online","off"}):
+        raise ValueError("Kolumna 'channel' musi mieć wartości wyłącznie 'online' / 'off'.")
+
+    # >>> KLUCZOWA ZMIANA: reset indeksu, aby był 0..N-1 (eliminuje 'out of bounds')
+    df = df.copy().reset_index(drop=True)
+
+    df["treatment"]   = df["treatment"].astype(int)
+    df["y_returned"]  = df["y_returned"].astype(int)
+
+    # imputacja liczb medianą
+    for f in features:
+        if f in df.columns and is_numeric_dtype(df[f]):
+            med = pd.to_numeric(df[f], errors="coerce").median()
+            df[f] = pd.to_numeric(df[f], errors="coerce").fillna(med)
+
+    y = df["y_returned"].values
+    t = df["treatment"].values
+    N = len(df)
+
+    # ===================== 1) PROPENSITY e(x) — OOF =======================
+    if HAVE_LGBM:
+        prop = LGBMClassifier(
+            force_row_wise=True,
+            n_estimators=1000, learning_rate=0.05,
+            num_leaves=31, min_data_in_leaf=200,
+            subsample=0.8, colsample_bytree=0.8,
+            objective="binary", random_state=seed, n_jobs=-1, verbose=-1
+        )
+    else:
+        from sklearn.ensemble import GradientBoostingClassifier
+        prop = GradientBoostingClassifier(random_state=seed)
+
+    e_hat = np.zeros(N)
+    skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed)
+    aucs = []
+    for tr_idx, ho_idx in skf.split(df[features], t):
+        tr = df.iloc[tr_idx]; ho = df.iloc[ho_idx]
+        pre_p, _, _ = build_preprocessor(tr, features)
+        pipe_p = Pipeline([("pre", pre_p), ("clf", prop)])
+        pipe_p.fit(tr[features], tr["treatment"])
+        e_hat[ho_idx] = pipe_p.predict_proba(ho[features])[:,1]
+        aucs.append(roc_auc_score(tr["treatment"], pipe_p.predict_proba(tr[features])[:,1]))
+    print(f"[Propensity] AUC folds: {np.round(np.array(aucs),4)}  | mean={np.mean(aucs):.4f}")
+
+    e_clip = np.clip(e_hat, TRIM_LOW, TRIM_HIGH)
+
+    # ===================== 2) μ0(x), μ1(x) — OOF ==========================
+    if HAVE_LGBM:
+        mu_clf = lambda: LGBMClassifier(
+            force_row_wise=True,
+            n_estimators=1200, learning_rate=0.05,
+            num_leaves=63, min_data_in_leaf=200,
+            subsample=0.8, colsample_bytree=0.8,
+            objective="binary", random_state=seed, n_jobs=-1, verbose=-1
+        )
+    else:
+        from sklearn.ensemble import GradientBoostingClassifier
+        mu_clf = lambda: GradientBoostingClassifier(random_state=seed)
+
+    mu0_oof = np.zeros(N)
+    mu1_oof = np.zeros(N)
+
+    skf2 = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed+1)
+    for tr_idx, ho_idx in skf2.split(df[features], t):
+        tr = df.iloc[tr_idx]; ho = df.iloc[ho_idx]
+
+        # μ1 na treated (TRAIN → fit, HO → predict)
+        tr_treat = tr.loc[tr["treatment"] == 1]
+        pre1, _, _ = build_preprocessor(tr_treat, features)
+        mu1_model = mu_clf()
+        mu1_pipe  = Pipeline([("pre", pre1), ("clf", mu1_model)])
+        mu1_pipe.fit(tr_treat[features], tr_treat["y_returned"])
+        mu1_oof[ho_idx] = mu1_pipe.predict_proba(ho[features])[:,1]
+
+        # μ0 na control (TRAIN → fit, HO → predict)
+        tr_ctrl = tr.loc[tr["treatment"] == 0]
+        pre0, _, _ = build_preprocessor(tr_ctrl, features)
+        mu0_model = mu_clf()
+        mu0_pipe  = Pipeline([("pre", pre0), ("clf", mu0_model)])
+        mu0_pipe.fit(tr_ctrl[features], tr_ctrl["y_returned"])
+        mu0_oof[ho_idx] = mu0_pipe.predict_proba(ho[features])[:,1]
+
+    # ===================== 3) Pseudo-outcomes D1/D0 (OOF) =================
+    D1 = np.zeros(N); D0 = np.zeros(N)
+    D1[t==1] = y[t==1] - mu0_oof[t==1]     # treated
+    D0[t==0] = mu1_oof[t==0] - y[t==0]     # control
+
+    # ===================== 4) τ1(x), τ0(x) — OOF z IPW ====================
+    if HAVE_LGBM:
+        tau_reg = lambda: LGBMRegressor(
+            force_row_wise=True,
+            n_estimators=800, learning_rate=0.05,
+            num_leaves=63, min_data_in_leaf=200,
+            subsample=0.8, colsample_bytree=0.8,
+            objective="regression", random_state=seed, n_jobs=-1, verbose=-1
+        )
+    else:
+        from sklearn.ensemble import GradientBoostingRegressor
+        tau_reg = lambda: GradientBoostingRegressor(random_state=seed)
+
+    tau1_oof = np.zeros(N)
+    tau0_oof = np.zeros(N)
+
+    sw_t_all = 1.0 / e_clip
+    sw_c_all = 1.0 / (1.0 - e_clip)
+
+    skf3 = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed+2)
+    for tr_idx, ho_idx in skf3.split(df[features], t):
+        tr = df.iloc[tr_idx]; ho = df.iloc[ho_idx]
+
+        # τ1: uczymy na treated z TRAIN
+        tr_treat_idx = tr.index[tr["treatment"] == 1].to_numpy()
+        pre_t1, _, _ = build_preprocessor(df.iloc[tr_treat_idx], features)
+        tau1_model = tau_reg()
+        tau1_pipe  = Pipeline([("pre", pre_t1), ("reg", tau1_model)])
+        tau1_pipe.fit(
+            df.iloc[tr_treat_idx][features],
+            D1[tr_treat_idx],
+            reg__sample_weight=sw_t_all[tr_treat_idx]
+        )
+        tau1_oof[ho_idx] = tau1_pipe.predict(df.iloc[ho_idx][features])
+
+        # τ0: uczymy na control z TRAIN
+        tr_ctrl_idx = tr.index[tr["treatment"] == 0].to_numpy()
+        pre_t0, _, _ = build_preprocessor(df.iloc[tr_ctrl_idx], features)
+        tau0_model = tau_reg()
+        tau0_pipe  = Pipeline([("pre", pre_t0), ("reg", tau0_model)])
+        tau0_pipe.fit(
+            df.iloc[tr_ctrl_idx][features],
+            D0[tr_ctrl_idx],
+            reg__sample_weight=sw_c_all[tr_ctrl_idx]
+        )
+        tau0_oof[ho_idx] = tau0_pipe.predict(df.iloc[ho_idx][features])
+
+    # ===================== 5) Agregacja i kalibracja τ =====================
+    tau_raw = e_clip * tau0_oof + (1 - e_clip) * tau1_oof
+
+    ate_diff = y[t==1].mean() - y[t==0].mean()
+    ate_ipw  = ipw_ate(y, t, e_hat)
+    shift    = float(ate_ipw - np.mean(tau_raw))
+    tau_cal  = tau_raw + shift
+
+    print("\n=== WYNIKI (X-Learner — FULL CROSS-FIT) ===")
+    print(f"ATE diff-in-means (all): {ate_diff:.4f}")
+    print(f"ATE IPW (all):           {ate_ipw:.4f}")
+    print(f"mean(tau_raw):           {np.mean(tau_raw):.4f}")
+    print(f"mean(tau_cal):           {np.mean(tau_cal):.4f}   (po kalibracji SHIFT)")
+    for k, v in topk_curve(tau_cal):
+        print(f"Top {k:>3d}% τ_cal mean: {v:.4f}")
+
+    # ===================== 6) EV + blended commission =====================
+    mu0 = mu0_oof
+    mu1_cal = np.clip(mu0 + tau_cal, 0.0, 1.0)
+
+    rate_blended = blended_comm_rate(df["channel"])
+    expected_margin_raw = df["value"].astype(float) * rate_blended
+    cap = np.quantile(expected_margin_raw[~np.isnan(expected_margin_raw)], winsor_p)
+    expected_margin = np.minimum(expected_margin_raw, cap)
+
+    ev_no_call = mu0 * expected_margin
+    ev_call    = mu1_cal * expected_margin - call_cost
+    incremental_value = ev_call - ev_no_call
+
+    recommend_call = (tau_cal > 0) & (incremental_value > 0) & (mu1_cal > mu0)
+
+    ch = df["channel"].fillna("online").astype(str).str.lower()
+    p_on  = np.where(ch == "online", TRANSITION["online"]["online"], TRANSITION["off"]["online"])
+    p_off = 1.0 - p_on
+    margin_online  = df["value"].astype(float) * COMM_RATE_ONLINE
+    margin_offline = df["value"].astype(float) * COMM_RATE_OFFLINE
+
+    out = pd.DataFrame({
+        "phone": df["phone"].values,
+        "value": df["value"].values,
+        "channel_now": ch.values,
+        "p_return_online": p_on,
+        "p_return_offline": p_off,
+        "margin_online": margin_online,
+        "margin_offline": margin_offline,
+        "expected_margin_raw": expected_margin_raw,
+        "expected_margin_capped": expected_margin,
+        "ev_no_call": ev_no_call,
+        "ev_call": ev_call,
+        "incremental_value": incremental_value,
+        "uplift_estimated": tau_cal,
+        "mu0": mu0,
+        "mu1_cal": mu1_cal,
+        "return_value": df.get("return_value", pd.Series(index=df.index, dtype=float))
+    })
+
+    out["actual_margin"]  = df.get("return_value", pd.Series(index=df.index, dtype=float)) * rate_blended
+    out["recommend_call"] = recommend_call
+
+    table_ev = out.sort_values("incremental_value", ascending=False).reset_index(drop=True)
+
+    metrics = {
+        "ate_diff": float(ate_diff),
+        "ate_ipw": float(ate_ipw),
+        "mean_tau_raw": float(np.mean(tau_raw)),
+        "mean_tau_cal": float(np.mean(tau_cal)),
+        "topk_raw": topk_curve(tau_raw),
+        "topk_cal": topk_curve(tau_cal),
+        "prop_auc_mean": float(np.mean(aucs)),
+        "prop_auc_folds": np.array(aucs),
+    }
+    return metrics, table_ev
+
+
+# ======== PRZYKŁADOWE ODPALENIE ========
+# Wymagane kolumny w df_model: treatment, y_returned, value, phone, channel
+for col in ["treatment","y_returned","value","phone","channel"]:
+    if col not in df_model.columns:
+        raise ValueError(f"Brak kolumny: {col}")
+df_run = df_model.dropna(subset=["treatment","y_returned","value","phone","channel"]).copy()
+df_run["treatment"]  = df_run["treatment"].astype(int)
+df_run["y_returned"] = df_run["y_returned"].astype(int)
+
+# TOP_FEATURES – Twoja lista cech (np. z rankingu)
+# TOP_FEATURES = [...]
+
+metrics, table_ev = run_xlearner_full_crossfit(df_run, TOP_FEATURES)
+
+print("\n=== TOP-20 po incremental_value ===")
+print(
+    table_ev.loc[:, [
+        "phone",
+        "ev_no_call", "ev_call",
+        "incremental_value",
+        "uplift_estimated",
+        "mu0","mu1_cal",
+        "return_value","actual_margin"
+    ]].head(20).to_string(index=False)
+)
+
+```
+
+
+
+
+# Wykresy polityk
+```{python}
+# Klienci, którzy nie odebrali, nie mają doliczonego kosztu, ani efektu upliftu 
+
+# === Przygotowanie flag REACH i rysowanie 4 linii z poprawną logiką kosztów ===
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+# 0) Bezpieczne przygotowanie call_group w df_run
+if "call_group" not in df_run.columns:
+    # jeśli nie masz tej kolumny — zakładamy, że nikt nie był dodzwoniony
+    df_run = df_run.copy()
+    df_run["call_group"] = "NO_REACH"
+
+# 1) Zbuduj słownik flag per phone (agregacja MAX gdyby były duplikaty)
+def _norm(x):
+    return (str(x).strip().upper()) if pd.notna(x) else ""
+
+tmp = df_run.loc[:, ["phone", "call_group"]].copy()
+tmp["cg"] = tmp["call_group"].map(_norm)
+
+tmp["REACHED"]  = (tmp["cg"] == "REACHED").astype(int)
+tmp["NO_REACH"] = (tmp["cg"] == "NO_REACH").astype(int)
+tmp["NO_CALL"]  = (tmp["cg"] == "NO_CALL").astype(int)
+
+# jeśli były duplikaty phone, bierzemy maksymalną „prawdę”
+flags = (
+    tmp.groupby("phone", as_index=False, observed=False)[["REACHED","NO_REACH","NO_CALL"]]
+       .max()
+)
+
+# 2) Dołącz flagi do table_ev (bez duplikatów kolumn)
+table_ev = table_ev.copy()
+for col in ["REACHED","NO_REACH","NO_CALL"]:
+    if col in table_ev.columns:
+        table_ev.drop(columns=[col], inplace=True)
+
+table_ev = table_ev.merge(flags, on="phone", how="left")
+
+# 3) Wypełnij brakujące flagi zerami i zamień na int
+for col in ["REACHED","NO_REACH","NO_CALL"]:
+    table_ev[col] = table_ev[col].fillna(0).astype(int)
+
+# 4) Upewnij się, że mamy wymagane kolumny EV
+need_ev = ["ev_call","ev_no_call","incremental_value","recommend_call"]
+for col in need_ev:
+    if col not in table_ev.columns:
+        raise KeyError(f"Brakuje kolumny w table_ev: '{col}' – uruchom najpierw etap liczenia EV.")
+
+# 5) Wektory bazowe
+ev_call_true   = table_ev["ev_call"].astype(float).to_numpy()      # ev_call już zawiera koszt telefonu
+ev_no_call     = table_ev["ev_no_call"].astype(float).to_numpy()
+rec_flag       = table_ev["recommend_call"].astype(bool).to_numpy()
+
+mask_reached   = table_ev["REACHED"].to_numpy(dtype=bool)
+mask_no_reach  = table_ev["NO_REACH"].to_numpy(dtype=bool)
+mask_no_call   = table_ev["NO_CALL"].to_numpy(dtype=bool)
+
+# 6) Definicja EV „jeśli dzwonimy teraz” wg reguły:
+#    NO_REACH -> ev_no_call (bez kosztu)
+#    REACHED lub NO_CALL -> ev_call (z kosztem)
+ev_if_call = np.where(mask_no_reach, ev_no_call, ev_call_true)
+
+# 7) TOP-N (malejąco po incremental_value)
+top_order = table_ev["incremental_value"].to_numpy().argsort()[::-1]
+
+# TOP-N: dzwonimy do wszystkich
+cum_top_all = np.cumsum(ev_if_call[top_order])
+
+# TOP-N: dzwonimy selektywnie (tylko recommend_call==True; inaczej „nie dzwonimy”)
+ev_top_sel  = np.where(rec_flag[top_order], ev_if_call[top_order], ev_no_call[top_order])
+cum_top_sel = np.cumsum(ev_top_sel)
+
+# 8) Losowy porządek: najpierw REACHED (shuffle), potem reszta (shuffle)
+rng = np.random.default_rng(42)
+idx_all     = np.arange(len(table_ev))
+idx_reached = idx_all[mask_reached]
+idx_rest    = idx_all[~mask_reached]  # (tu są NO_REACH i NO_CALL)
+
+rng.shuffle(idx_reached)
+rng.shuffle(idx_rest)
+rand_order = np.concatenate([idx_reached, idx_rest])
+
+# Losowy: dzwonimy do wszystkich (z tą samą logiką NO_REACH/REACHED/NO_CALL)
+cum_rand_all = np.cumsum(ev_if_call[rand_order])
+
+# Losowy: „tylko faktycznie zadzwonieni” (historycznie)
+#  - t==1 & REACHED  -> ev_call_true
+#  - t==1 & NO_REACH -> ev_no_call
+#  - t==0            -> ev_no_call
+if "treatment" in table_ev.columns:
+    treat_hist = table_ev["treatment"].fillna(0).astype(int).to_numpy()
+else:
+    # jeśli nie masz treatment w table_ev, dołącz z df_run
+    add_t = df_run.loc[:, ["phone","treatment"]].drop_duplicates("phone")
+    table_ev = table_ev.merge(add_t, on="phone", how="left", suffixes=("","_t_hist"))
+    treat_hist = table_ev["treatment"].fillna(0).astype(int).to_numpy()
+
+t_rand           = (treat_hist[rand_order] == 1)
+cg_rand_reached  = mask_reached[rand_order]
+ev_rand_sel = np.where(
+    t_rand & cg_rand_reached, ev_call_true[rand_order],
+    ev_no_call[rand_order]
+)
+cum_rand_sel = np.cumsum(ev_rand_sel)
+
+# 9) Rysunek
+N = np.arange(1, len(table_ev) + 1)
+
+plt.figure(figsize=(10,6))
+# TOP-N: dzwonimy do wszystkich (niebieska, ciągła)
+plt.plot(N, cum_top_all, color="blue", linewidth=2, 
+label="Porządek TOP-N: dzwonimy do wszystkich")
+# TOP-N: tylko opłacalni (niebieska, przerywana)
+plt.plot(N, cum_top_sel, color="blue", linewidth=2, linestyle="--", 
+label="Porządek TOP-N: tylko opłacalni")
+# Losowy: dzwonimy do wszystkich (czerwona, ciągła)
+plt.plot(N, cum_rand_all, color="red", linewidth=2, 
+label="Porządek losowy: dzwonimy do wszystkich")
+# Losowy: tylko faktycznie zadzwonieni (czerwona, przerywana)
+plt.plot(N, cum_rand_sel, color="red", linewidth=2, linestyle="--", 
+label="Porządek losowy: tylko faktyczne telefony")
+
+plt.title("Skumulowany przychód (GROSS)")
+plt.xlabel("Liczba klientów N (od początku krzywej)")
+plt.ylabel("Skumulowany przychód (PLN)")
+plt.legend()
+plt.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.show()
+
+
+# --- 2) Wykres „na osobę” (skumulowany / N) ---
+N = np.arange(1, len(table_ev) + 1, dtype=float)
+plt.figure(figsize=(10,6))
+
+plt.plot(N, cum_top_all / N, color="blue", linewidth=2, label="TOP-N: dzwonimy do wszystkich")
+plt.plot(N, cum_top_sel / N, color="blue", linewidth=2, linestyle="--", label="TOP-N: tylko opłacalni")
+plt.plot(N, cum_rand_all / N, color="red",  linewidth=2, label="Porządek losowy: dzwonimy do wszystkich")
+plt.plot(N, cum_rand_sel / N, color="red",  linewidth=2, linestyle="--", label="Porządek losowy: tylko faktycznie zadzwonieni")
+
+plt.title("Skumulowany przychód NET na osobę (EV / N)")
+plt.xlabel("Liczba klientów N (od początku krzywej)")
+plt.ylabel("Średni przychód na osobę (PLN)")
+plt.legend()
+plt.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.show()
+
+```
+
+# Podsumowanie polityk 
+```{python}
+import numpy as np
+import pandas as pd
+
+CALL_COST = 16.39  # ta sama wartość co przy liczeniu EV
+
+def _ensure_flags(df_run: pd.DataFrame) -> pd.DataFrame:
+    """Zwraca DataFrame [phone, REACHED, NO_REACH, NO_CALL, treatment] z zagregowanymi flagami."""
+    def _norm(x):
+        return (str(x).strip().upper()) if pd.notna(x) else ""
+    tmp = df_run.loc[:, ["phone", "call_group"]].copy()
+    if "call_group" not in tmp:
+        tmp["call_group"] = "NO_REACH"
+    tmp["cg"] = tmp["call_group"].map(_norm)
+
+    tmp["REACHED"]  = (tmp["cg"] == "REACHED").astype(int)
+    no_reach_mask = (tmp["cg"] == "NO_REACH") | (tmp["cg"] == "NOT_REACHED")
+    tmp["NO_REACH"] = no_reach_mask.astype(int)
+    tmp["NO_CALL"]  = (tmp["cg"] == "NO_CALL").astype(int)
+
+    # ✅ ucisza FutureWarning i jest zgodne z przyszłym domyślnym zachowaniem Pandas
+    flags = (
+        tmp.groupby("phone", as_index=False, observed=True)[["REACHED","NO_REACH","NO_CALL"]]
+           .max()
+    )
+
+    if "treatment" in df_run.columns:
+        tr = df_run.loc[:, ["phone","treatment"]].drop_duplicates("phone")
+        flags = flags.merge(tr, on="phone", how="left")
+    else:
+        flags["treatment"] = np.nan
+
+    return flags
+
+def _attach_flags_to_ev(table_ev: pd.DataFrame, flags: pd.DataFrame) -> pd.DataFrame:
+    te = table_ev.copy()
+    # usuń ewentualne stare flagi i dołącz świeże
+    for c in ["REACHED","NO_REACH","NO_CALL","treatment"]:
+        if c in te.columns:
+            te = te.drop(columns=[c])
+    te = te.merge(flags, on="phone", how="left")
+    for c in ["REACHED","NO_REACH","NO_CALL"]:
+        te[c] = te[c].fillna(0).astype(int)
+    te["treatment"] = te["treatment"].fillna(0).astype(int)
+    return te
+
+def sanity_policies_table(df_run: pd.DataFrame, table_ev: pd.DataFrame, call_cost: float = CALL_COST) -> pd.DataFrame:
+    """
+    Buduje tabelę sanity dla 4 polityk:
+      - TOP-N: dzwonimy do wszystkich (poza NO_REACH)
+      - TOP-N: tylko opłacalni (recommend_call==True; inaczej no-call)
+      - Losowo: dzwonimy do wszystkich (poza NO_REACH)
+      - Losowo: tylko faktycznie zadzwonieni (treatment==1 & REACHED==1)
+    Kolumny:
+      case, n, n_calls, p_pred_no_call, p_pred_policy, Σ GROSS (with-call), Σ KOSZT, Σ NET (with-call),
+      Σ NET (no-call), Δ NET, EV no-call / os., EV with-call / os., Δ / os.
+    """
+    # sanity wymaganych kolumn w EV
+    need = {"phone","mu0","mu1_cal","ev_no_call","ev_call","incremental_value","recommend_call"}
+    missing = need - set(table_ev.columns)
+    if missing:
+        raise KeyError(f"Brakuje w table_ev kolumn: {missing}")
+
+    flags = _ensure_flags(df_run)
+    te = _attach_flags_to_ev(table_ev, flags)
+
+    mu0   = te["mu0"].to_numpy(float)
+    mu1   = te["mu1_cal"].to_numpy(float)
+    ev_nc = te["ev_no_call"].to_numpy(float)
+    ev_c  = te["ev_call"].to_numpy(float)
+    rec   = te["recommend_call"].to_numpy(bool)
+
+    is_reached  = te["REACHED"].to_numpy(bool)
+    is_noreach  = te["NO_REACH"].to_numpy(bool)
+    is_nocall   = te["NO_CALL"].to_numpy(bool)
+    treat       = te["treatment"].to_numpy(int)
+
+    n_total = len(te)
+
+    # --- definicje polityk na poziomie jednostki (will_call) ---
+    # 1) TOP-N: dzwonimy do wszystkich poza NO_REACH
+    will_call_top_all = ~is_noreach
+
+    # 2) TOP-N: dzwonimy selektywnie (tylko tam, gdzie recommend_call), NO_REACH zawsze no-call
+    will_call_top_sel = (~is_noreach) & rec
+
+    # 3) Losowo: dzwonimy do wszystkich (poza NO_REACH) — suma = jak 1), inna tylko kolejność na wykresie
+    will_call_rand_all = ~is_noreach
+
+    # 4) Losowo: tylko faktycznie zadzwonieni: treatment==1 & REACHED==1
+    will_call_rand_sel = (treat == 1) & is_reached
+
+    policies = [
+        ("TOP-N: tylko opłacalni",             will_call_top_sel),
+        ("TOP-N: dzwonimy do wszystkich",      will_call_top_all),
+        ("Losowo: dzwonimy do wszystkich",     will_call_rand_all),
+        ("Losowo: tylko faktycznie zadzwonieni", will_call_rand_sel),
+    ]
+
+    rows = []
+    for name, will_call in policies:
+        will_call = np.asarray(will_call, dtype=bool)
+
+        # p_pred_no_call = średnie μ0 w całej populacji
+        p_pred_no_call = float(mu0.mean())
+        # p_pred_policy = średnie prawd. powrotu pod polityką = mean(will_call*μ1 + (1-will_call)*μ0)
+        p_pred_policy  = float(np.mean(np.where(will_call, mu1, mu0)))
+
+        # GROSS with-call: tam gdzie dzwonimy → ev_call + koszt; gdzie nie → ev_no_call
+        gross_with_call = float(np.sum(np.where(will_call, ev_c + call_cost, ev_nc)))
+        # Koszt = CALL_COST * liczba połączeń
+        cost_total = float(call_cost * will_call.sum())
+        # NET with-call (czyli EV) = tam gdzie dzwonimy ev_call, gdzie nie ev_no_call
+        net_with_call = float(np.sum(np.where(will_call, ev_c, ev_nc)))
+        # NET no-call (baseline, dla porównania) — niezależny od polityki
+        net_no_call = float(ev_nc.sum())
+        delta_net = net_with_call - net_no_call
+
+        rows.append({
+            "case": name,
+            "n": int(n_total),
+            "n_calls": int(will_call.sum()),
+            "p_pred_no_call": p_pred_no_call,
+            "p_pred_policy": p_pred_policy,
+            "Σ PRZYCHÓD z telefonem (GROSS)": gross_with_call,
+            "Σ KOSZT telefonu": cost_total,
+            "Σ ZYSK z telefonem (NET)": net_with_call,
+            "Σ ZYSK bez telefonu (NET)": net_no_call,
+            "Δ ZYSK (telefon − brak)": delta_net,
+            # per-person (po całej populacji; jeśli wolisz wykluczyć NO_REACH, zmień denominator)
+            "EV no-call / os.": net_no_call / n_total,
+            "EV with-call / os.": net_with_call / n_total,
+            "Δ / os.": delta_net / n_total,
+        })
+
+    out = pd.DataFrame(rows)
+
+    # ładny print
+    def pln(x): return f"{x:,.2f} zł".replace(",", "X").replace(".", ",").replace("X",".")
+    disp = out.copy()
+    money_cols = ["Σ PRZYCHÓD z telefonem (GROSS)","Σ KOSZT telefonu",
+                  "Σ ZYSK z telefonem (NET)","Σ ZYSK bez telefonu (NET)","Δ ZYSK (telefon − brak)",
+                  "EV no-call / os.","EV with-call / os.","Δ / os."]
+    for c in money_cols:
+        disp[c] = disp[c].map(pln)
+    disp["p_pred_no_call"] = disp["p_pred_no_call"].map(lambda v: f"{v:.4f}")
+    disp["p_pred_policy"]  = disp["p_pred_policy"].map(lambda v: f"{v:.4f}")
+
+    print("\n=== SANITY CHECK POLITYK (GROSS + koszt + NET + p_pred) ===")
+    print(disp.to_string(index=False))
+
+    return out
+
+# ===== URUCHOM =====
+sanity_policies = sanity_policies_table(df_run, table_ev, call_cost=CALL_COST)
+sanity_policies  # <- surowe liczby, można dalej przetwarzać
+
+```
+
+
+
+
+# SANITY CHECK – GROUPS
+```{python}
+import numpy as np
+import pandas as pd
+
+CALL_COST = 16.39
+
+# --- Normalizacja call_group do 3 etykiet + flagi ---
+def normalize_call_group(s: pd.Series) -> pd.Series:
+    s = s.astype("object").fillna("").str.lower().str.strip()
+    s = s.str.replace(r"[\s\-]+", "_", regex=True)
+    s = s.replace({
+        "reached": "reached",
+        "no_reach": "no_reach",
+        "no_reached": "no_reach",
+        "not_reached": "no_reach",
+        "no_call": "no_call",
+    })
+    s = s.where(s.isin(["reached", "no_reach", "no_call"]), other="no_call")
+    return s.str.upper()  # REACHED / NO_REACH / NO_CALL
+
+def build_flags(call_group: pd.Series) -> pd.DataFrame:
+    cg = normalize_call_group(call_group)
+    return pd.DataFrame({
+        "REACHED":   (cg == "REACHED").astype(int),
+        "NO_REACH":  (cg == "NO_REACH").astype(int),
+        "NO_CALL":   (cg == "NO_CALL").astype(int),
+    })
+
+def _ensure_flag(df: pd.DataFrame, name: str) -> pd.Series:
+    """Zwróć kolumnę flagową 'name' niezależnie od sufiksów po merge."""
+    if name in df.columns:
+        return df[name].astype(int)
+    cand = [c for c in df.columns if c == f"{name}_x" or c == f"{name}_y"]
+    if cand:
+        return df[cand].max(axis=1).fillna(0).astype(int)
+    return pd.Series(0, index=df.index, dtype=int)
+
+def sanity_check_table(table_ev: pd.DataFrame, df_run: pd.DataFrame) -> pd.DataFrame:
+    """
+    Tabela sanity check dla REACHED / NO_REACH / NO_CALL / NO_REACH+NO_CALL / ALL:
+      - liczebność
+      - p_hist
+      - p_pred_no_call (μ0), p_pred_with_call (μ1_cal), uplift_model = μ1_cal − μ0
+      - Σ PRZYCHÓD (GROSS) z tel, Σ KOSZT, Σ ZYSK (NET) z tel, Σ ZYSK (NET) bez tel, Δ ZYSK
+      - Σ REAL return_value (suma realnych kwot z powrotów)
+    Zasady kosztu:
+      - NO_REACH → brak kosztu i jak no-call,
+      - REACHED/NO_CALL → „jak call”,
+      - NO_REACH+NO_CALL → unia OR (NO_REACH jak no-call, NO_CALL jak call).
+    """
+    # 1) Wymagane kolumny EV
+    need_ev = {"phone", "ev_call", "ev_no_call", "mu0", "mu1_cal"}
+    miss_ev = need_ev - set(table_ev.columns)
+    if miss_ev:
+        raise KeyError(f"Brak kolumn w table_ev: {miss_ev}")
+
+    te = table_ev.copy()
+
+    # 2) Usuń ewentualne flagi z table_ev, by uniknąć sufiksów po merge
+    for c in ["REACHED", "NO_REACH", "NO_CALL", "call_group", "y_returned"]:
+        if c in te.columns:
+            te = te.drop(columns=[c])
+
+    # 3) Zbuduj bazę po 1 rekordzie/phone z flagami i y_returned
+    base = df_run.loc[:, ["phone", "call_group", "y_returned"]].drop_duplicates("phone").copy()
+    base["call_group"] = base["call_group"].fillna("NO_CALL")
+    base["y_returned"] = pd.to_numeric(base["y_returned"], errors="coerce")
+    flags = build_flags(base["call_group"])
+    base = pd.concat([base, flags], axis=1)
+
+    # 4) Dodaj realne return_value (z table_ev lub df_run)
+    if "return_value" in te.columns:
+        # już jest w table_ev
+        pass
+    else:
+        if "return_value" in df_run.columns:
+            rv_map = df_run.loc[:, ["phone", "return_value"]].drop_duplicates("phone")
+            te = te.merge(rv_map, on="phone", how="left")
+        else:
+            te["return_value"] = 0.0  # gdy kompletnie brak, ustaw 0
+
+    te["return_value"] = pd.to_numeric(te["return_value"], errors="coerce").fillna(0.0)
+
+    # 5) Merge EV + baza
+    df = te.merge(base, on="phone", how="left")
+
+    # 6) Po scaleniu upewnij się, że flagi są bez sufiksów
+    for name in ["REACHED", "NO_REACH", "NO_CALL"]:
+        df[name] = _ensure_flag(df, name)
+
+    # 7) Grupy (z OR dla NO_REACH+NO_CALL + ALL)
+    groups = {
+        "REACHED":           (df["REACHED"] == 1),
+        "NO_REACH":          (df["NO_REACH"] == 1),
+        "NO_CALL":           (df["NO_CALL"]  == 1),
+        "NO_REACH+NO_CALL":  ((df["NO_REACH"] == 1) | (df["NO_CALL"] == 1)),
+        "ALL":               pd.Series(True, index=df.index),  # wszystko
+    }
+
+    rows = []
+    for label, mask in groups.items():
+        sub = df.loc[mask].copy()
+        n = int(mask.sum())
+        if n == 0:
+            rows.append({
+                "grupa": label, "liczebność": 0,
+                "p_hist": np.nan,
+                "p_pred_no_call": np.nan, "p_pred_with_call": np.nan, "uplift_model": np.nan,
+                "Σ PRZYCHÓD z telefonem (GROSS)": 0.0, "Σ KOSZT telefonu": 0.0,
+                "Σ ZYSK z telefonem (NET)": 0.0, "Σ ZYSK bez telefonu (NET)": 0.0,
+                "Δ ZYSK (telefon − brak)": 0.0,
+                "Σ REAL return_value": 0.0,
+            })
+            continue
+
+        # metryki modelowe (średnie)
+        p_hist = float(sub["y_returned"].mean())
+        p_mu0  = float(sub["mu0"].mean())       # p_pred_no_call
+        p_mu1  = float(sub["mu1_cal"].mean())   # p_pred_with_call
+        uplift = p_mu1 - p_mu0
+
+        # EV (NET) → z tego liczymy GROSS i KOSZT zgodnie z zasadami
+        ev_c = sub["ev_call"].astype(float).to_numpy()    # NET z tel
+        ev_n = sub["ev_no_call"].astype(float).to_numpy() # NET bez tel = GROSS bez kosztu
+
+        if label == "NO_REACH":
+            # jak no-call
+            gross_with_call = ev_n.sum()
+            cost_with_call  = 0.0
+            net_with_call   = ev_n.sum()
+        elif label == "NO_REACH+NO_CALL":
+            is_no_reach = (sub["NO_REACH"] == 1).to_numpy(bool)
+            is_no_call  = (sub["NO_CALL"]  == 1).to_numpy(bool)
+
+            gross_nr = ev_n[is_no_reach].sum()
+            cost_nr  = 0.0
+            net_nr   = ev_n[is_no_reach].sum()
+
+            gross_nc = (ev_c[is_no_call] + CALL_COST).sum()
+            cost_nc  = CALL_COST * int(is_no_call.sum())
+            net_nc   = ev_c[is_no_call].sum()
+
+            gross_with_call = gross_nr + gross_nc
+            cost_with_call  = cost_nr  + cost_nc
+            net_with_call   = net_nr   + net_nc
+        else:
+            # REACHED / NO_CALL / ALL → „jak call”
+            gross_with_call = (ev_c + CALL_COST).sum()
+            cost_with_call  = CALL_COST * n
+            net_with_call   = ev_c.sum()
+
+        net_no_call = ev_n.sum()
+        delta_net   = net_with_call - net_no_call
+
+        # suma realnych kwot z powrotów
+        sum_return_value = float(sub["return_value"].sum())
+
+        rows.append({
+            "grupa": label,
+            "liczebność": n,
+            "p_hist": p_hist,
+            "p_pred_no_call": p_mu0,
+            "p_pred_with_call": p_mu1,
+            "uplift_model": uplift,
+            "Σ PRZYCHÓD z telefonem (GROSS)": float(gross_with_call),
+            "Σ KOSZT telefonu": float(cost_with_call),
+            "Σ ZYSK z telefonem (NET)": float(net_with_call),
+            "Σ ZYSK bez telefonu (NET)": float(net_no_call),
+            "Δ ZYSK (telefon − brak)": float(delta_net),
+            "Σ REAL return_value": sum_return_value,
+        })
+
+    out = pd.DataFrame(rows)
+
+    # — ładny print —
+    def pln(x): return f"{x:,.2f} zł".replace(",", "X").replace(".", ",").replace("X", ".")
+    disp = out.copy()
+    for c in ["Σ PRZYCHÓD z telefonem (GROSS)", "Σ KOSZT telefonu",
+              "Σ ZYSK z telefonem (NET)", "Σ ZYSK bez telefonu (NET)",
+              "Δ ZYSK (telefon − brak)", "Σ REAL return_value"]:
+        disp[c] = disp[c].map(pln)
+    disp["p_hist"]           = disp["p_hist"].map(lambda v: f"{v:.4f}" if pd.notna(v) else "—")
+    disp["p_pred_no_call"]   = disp["p_pred_no_call"].map(lambda v: f"{v:.4f}" if pd.notna(v) else "—")
+    disp["p_pred_with_call"] = disp["p_pred_with_call"].map(lambda v: f"{v:.4f}" if pd.notna(v) else "—")
+    disp["uplift_model"]     = disp["uplift_model"].map(lambda v: f"{v:+.4f}" if pd.notna(v) else "—")
+
+    print("\n=== SANITY CHECK (GROSS + koszt + NET + REAL return_value) ===")
+    print(disp.to_string(index=False))
+
+    return out
+
+# --- URUCHOMIENIE ---
+sanity_df = sanity_check_table(table_ev, df_run)
+sanity_df
+
+```
+
+# Better sanity check all in one 
+```{python}
+import numpy as np
+import pandas as pd
+
+CALL_COST = 16.39  # jak w modelu
+
+# ---------- wspólne utility ----------
+
+def _normalize_call_group(s: pd.Series) -> pd.Series:
+    s = s.astype("object").fillna("").str.lower().str.strip()
+    s = s.str.replace(r"[\s\-]+", "_", regex=True)
+    s = s.replace({
+        "reached": "reached",
+        "no_reach": "no_reach",
+        "no_reached": "no_reach",
+        "not_reached": "no_reach",
+        "no_call": "no_call",
+    })
+    s = s.where(s.isin(["reached", "no_reach", "no_call"]), other="no_call")
+    return s.str.upper()  # REACHED / NO_REACH / NO_CALL
+
+def _pln(x: float) -> str:
+    return f"{x:,.2f} zł".replace(",", "X").replace(".", ",").replace("X", ".")
+
+def _mean_safe(a) -> float:
+    a = np.asarray(a, dtype=float)
+    return float(np.nanmean(a)) if a.size else np.nan
+
+def _mask_from_spec(df_flags: pd.DataFrame, spec: str) -> pd.Series:
+    """
+    spec: 'REACHED', 'NO_REACH', 'NO_CALL' albo unia 'NO_REACH+NO_CALL'
+    """
+    parts = [p.strip().upper() for p in spec.split("+")]
+    known = {"REACHED","NO_REACH","NO_CALL"}
+    parts = [p for p in parts if p in known]
+    if not parts:
+        raise ValueError(f"Nieznana specyfikacja grupy: '{spec}'")
+    mask = False
+    for p in parts:
+        mask = mask | (df_flags[p] == 1)
+    return mask
+
+# ---------- główna funkcja porównawcza (z Δ NET) ----------
+
+def sanity_compare_groups_gross(
+    df_run: pd.DataFrame,
+    table_ev: pd.DataFrame,
+    group_left: str = "REACHED",
+    group_right: str = "NO_REACH",
+    call_cost: float = CALL_COST,
+    selective: bool = False,
+):
+    """
+    Porównanie dwóch grup (np. 'REACHED' vs 'NO_REACH+NO_CALL'):
+
+    - HIST: p_return + liczebności
+    - MODEL: średni uplift τ = μ1_cal − μ0 + liczebności
+    - SUMY: Σ GROSS no-call, Σ GROSS with-call, Σ KOSZT, oraz Δ ZYSK (NET)
+    - PER PERSON: średnie GROSS (no-call/with-call) i Δ/ os.
+
+    Reguły kosztu/przychodu:
+      * selective = False (prosty):
+          - 'with-call' GROSS = ev_call + CALL_COST dla wszystkich poza NO_REACH
+          - NO_REACH → traktowany jak no-call (GROSS = ev_no_call, KOSZT = 0)
+      * selective = True (polityka selektywna):
+          - will_call = recommend_call; gross = ev_call + CALL_COST jeśli True, inaczej ev_no_call
+          - koszt = CALL_COST * liczba wybranych (hipotetyczny także dla NO_REACH)
+    """
+
+    # Wymagane kolumny w EV
+    need = {"phone", "mu0", "mu1_cal", "ev_no_call", "ev_call"}
+    miss = need - set(table_ev.columns)
+    if miss:
+        raise KeyError(f"Brakuje kolumn w table_ev: {miss}")
+
+    df_ev = table_ev.copy()
+
+    # Uzupełnij recommend_call jeśli brak
+    if "recommend_call" not in df_ev.columns:
+        tau_ = (df_ev["mu1_cal"] - df_ev["mu0"]).astype(float)
+        inc_ = (df_ev["ev_call"] - df_ev["ev_no_call"]).astype(float)
+        df_ev["recommend_call"] = (tau_ > 0) & (inc_ > 0) & (df_ev["mu1_cal"] > df_ev["mu0"])
+
+    # Flagi REACHED/NO_REACH/NO_CALL na poziomie phone
+    base = df_run.loc[:, ["phone", "y_returned", "call_group"]].drop_duplicates("phone").copy()
+    base["call_group_norm"] = _normalize_call_group(base["call_group"])
+    base["REACHED"]   = (base["call_group_norm"] == "REACHED").astype(int)
+    base["NO_REACH"]  = (base["call_group_norm"] == "NO_REACH").astype(int)
+    base["NO_CALL"]   = (base["call_group_norm"] == "NO_CALL").astype(int)
+    base["y_returned"] = pd.to_numeric(base["y_returned"], errors="coerce")
+
+    # Merge EV
+    cols_ev = ["phone","mu0","mu1_cal","ev_no_call","ev_call","recommend_call"]
+    df = base.merge(df_ev[cols_ev], on="phone", how="inner")
+
+    # Maski wg parametrów
+    mL = _mask_from_spec(df, group_left)
+    mR = _mask_from_spec(df, group_right)
+
+    # Historia
+    p_L = _mean_safe(df.loc[mL, "y_returned"])
+    p_R = _mean_safe(df.loc[mR, "y_returned"])
+    n_L, n_R_ = int(mL.sum()), int(mR.sum())
+
+    # Model (τ = μ1 − μ0)
+    tau = (df["mu1_cal"] - df["mu0"]).astype(float)
+    tau_L = _mean_safe(tau.loc[mL])
+    tau_R = _mean_safe(tau.loc[mR])
+
+    # Sumy GROSS / koszty / Δ NET
+    def totals(mask: pd.Series) -> dict:
+        sub = df.loc[mask].copy()
+        n = len(sub)
+        if n == 0:
+            return {"n": 0, "gross_no_call": 0.0, "gross_with_call": 0.0, "cost": 0.0,
+                    "avg_no_call": np.nan, "avg_with_call": np.nan,
+                    "delta_net": 0.0, "avg_delta_net": np.nan}
+        ev_nc = sub["ev_no_call"].to_numpy(float)
+        ev_c  = sub["ev_call"].to_numpy(float)
+        cg    = sub["call_group_norm"].to_numpy(str)
+        if not selective:
+            # Prosty: NO_REACH jak no-call (brak kosztu), inni jak call
+            is_no_reach = (cg == "NO_REACH")
+            gross_with_call = np.where(is_no_reach, ev_nc, ev_c + call_cost).sum()
+            cost = call_cost * np.count_nonzero(~is_no_reach)
+            gross_no_call = ev_nc.sum()
+        else:
+            # Selektywny: call tylko tam, gdzie recommend_call
+            will_call = sub["recommend_call"].astype(bool).to_numpy()
+            gross_with_call = np.where(will_call, ev_c + call_cost, ev_nc).sum()
+            cost = call_cost * np.count_nonzero(will_call)
+            gross_no_call = ev_nc.sum()
+
+        # Δ NET = (with-call GROSS - koszt) - no-call GROSS
+        delta_net = (gross_with_call - cost) - gross_no_call
+
+        return {
+            "n": n,
+            "gross_no_call": float(gross_no_call),
+            "gross_with_call": float(gross_with_call),
+            "cost": float(cost),
+            "avg_no_call": float(gross_no_call / n),
+            "avg_with_call": float(gross_with_call / n),
+            "delta_net": float(delta_net),
+            "avg_delta_net": float(delta_net / n),
+        }
+
+    tot_L = totals(mL)
+    tot_R = totals(mR)
+
+    # ---- PRINT ----
+    mode = "SELEKTYWNA (recommend_call==True)" if selective else "PROSTA"
+    print(f"=== SANITY: {group_left} vs {group_right} — PRZYCHODY (GROSS) + KOSZT osobno [{mode}] ===")
+    print(f"HIST:    p_return({group_left})={p_L:.4f} (n={n_L})   |   p_return({group_right})={p_R:.4f} (n={n_R_})   "
+          f"→ uplift_hist = {p_L - p_R:+.4f}")
+    print(f"MODEL:   τ̄_{group_left}={tau_L:+.4f} (n={n_L})   |   τ̄_{group_right}={tau_R:+.4f} (n={n_R_})   "
+          f"→ uplift_model = {tau_L - tau_R:+.4f}")
+
+    print("\n--- SUMY (GROSS + koszt) ---")
+    print(f"{group_left}:  EV no-call (Σ GROSS) = {_pln(tot_L['gross_no_call'])}   |   "
+          f"EV with-call (Σ GROSS) = {_pln(tot_L['gross_with_call'])}   |   "
+          f"KOSZT = {_pln(tot_L['cost'])}   |   Δ ZYSK (NET) = {_pln(tot_L['delta_net'])}")
+    print(f"{group_right}: EV no-call (Σ GROSS) = {_pln(tot_R['gross_no_call'])}  |   "
+          f"EV with-call (Σ GROSS) = {_pln(tot_R['gross_with_call'])}  |   "
+          f"KOSZT = {_pln(tot_R['cost'])}  |   Δ ZYSK (NET) = {_pln(tot_R['delta_net'])}")
+
+    print("\n--- PER PERSON (GROSS) ---")
+    print(f"{group_left}:  EV no-call / os. = {_pln(tot_L['avg_no_call'])}   |   "
+          f"EV with-call / os. = {_pln(tot_L['avg_with_call'])}   |   "
+          f"Δ / os. = {_pln(tot_L['avg_delta_net'])}")
+    print(f"{group_right}: EV no-call / os. = {_pln(tot_R['avg_no_call'])}  |   "
+          f"EV with-call / os. = {_pln(tot_R['avg_with_call'])}  |   "
+          f"Δ / os. = {_pln(tot_R['avg_delta_net'])}")
+
+    return {
+        "hist": {
+            "group_left": group_left, "p_left": p_L, "n_left": n_L,
+            "group_right": group_right, "p_right": p_R, "n_right": n_R_,
+            "uplift_hist": p_L - p_R
+        },
+        "model": {
+            "tau_left": tau_L, "tau_right": tau_R, "uplift_model": tau_L - tau_R
+        },
+        "totals": {"left": tot_L, "right": tot_R}
+    }
+
+# ---------- PRZYKŁAD ----------
+# REACHED vs (NO_REACH + NO_CALL), tryb prosty
+_ = sanity_compare_groups_gross(df_run, table_ev,
+                                group_left="REACHED", group_right="NO_REACH+NO_CALL",
+                                call_cost=CALL_COST, selective=False)
+
+print("")
+# REACHED vs (NO_REACH + NO_CALL), tryb selektywny (dzwonimy tylko tam, gdzie rekomendowane)
+_ = sanity_compare_groups_gross(df_run, table_ev,
+                                group_left="REACHED", group_right="NO_REACH+NO_CALL",
+                                call_cost=CALL_COST, selective=True)
+
+```

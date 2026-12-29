@@ -1,19 +1,13 @@
 # Contact Uplift
 
-Which contacts have enough incremental value to justify their cost? This adaptation retains the X-Learner core, cross-fitted propensity and outcome estimates, inverse-probability weights and adjustment to the IPW average effect. Tree counts are reduced for the demo. Propensity AUC is measured on held-out folds.
+**[Read the original notebook](uplift.qmd)**
 
-The original analysis used successful contact as treatment. This simulation instead assigns a call attempt with probability depending on an observed feature. Its known effect varies across two groups. An attempt is recommended when predicted uplift times a fictional margin exceeds a fictional cost.
+This Quarto notebook explores customer contact groups, alternative control definitions, propensity models, cross-fitted X-Learners and the economics of a contact policy. Successful contact is the original treatment. Group labels include both NO_REACH and NOT_REACHED. Check their mapping before interpreting the comparisons. The analysis alone does not establish a causal effect.
 
-In the seeded run the simulated average effect is 0.061 and IPW estimates 0.066. The policy produces 5.50 synthetic units per person versus 1.11 for calling everyone. This comparison uses the known simulation effects on the same population. The global adjustment uses all outcomes. Independent policy evaluation and evidence about assignment would be required for real campaigns.
+## Source and reproducibility
 
-## Reproduce the example
+The file above is an unchanged historical source snapshot, including exploratory branches and comments. It requires the original data environment and supporting modules that are not bundled here. It contains database access calls. Review the source before running it. No customer dataset, credentials or trained model files are included.
 
-Use Python 3.11 in a fresh virtual environment.
+## Separate synthetic example
 
-```bash
-python -m pip install -r requirements.txt
-python model.py
-python -m pytest -q
-```
-
-This standalone reconstruction uses generated data only. All reported metrics describe the simulation. The historical dataset, database connections, fitted model files and operational configuration are excluded.
+The [runnable example](examples/README.md) is a later, simplified reconstruction. Run its commands from the `examples` directory. Its tests and metrics apply only to generated data. They do not validate the historical model.
